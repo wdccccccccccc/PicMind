@@ -144,14 +144,25 @@ std::vector<Source> readPage(const QSqlDatabase &db, const QString &modelKey,
 
 enum class FileState { Current, Unreadable, Changed };
 
-FileState fileState(const Source &source)
+FileState fileState(const QString &path, qint64 bytes, qint64 modifiedMs, bool verifyOpen = false)
 {
-    const QFileInfo info(source.path);
+    const QFileInfo info(path);
     const QDateTime modified = info.lastModified();
     if (!info.isFile() || !info.isReadable() || !modified.isValid())
         return FileState::Unreadable;
-    return info.size() == source.bytes && modified.toMSecsSinceEpoch() == source.modifiedMs
+    if (verifyOpen) {
+        // Permission metadata alone does not guarantee read access (e.g. Windows ACLs).
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return FileState::Unreadable;
+    }
+    return info.size() == bytes && modified.toMSecsSinceEpoch() == modifiedMs
         ? FileState::Current : FileState::Changed;
+}
+
+FileState fileState(const Source &source)
+{
+    return fileState(source.path, source.bytes, source.modifiedMs);
 }
 
 bool saveCurrent(const QSqlDatabase &db, const Source &source, const QString &modelKey,
@@ -248,8 +259,69 @@ void SemanticVectorStore::forEachCurrent(
     }
 }
 
+void SemanticVectorStore::forEachCurrentFile(
+    const QString &modelKey, SemanticFileCheckStats &stats,
+    const std::function<void(qint64, const QString &, const QString &, qint64,
+                             const semantic::SemanticVector &)> &visit) const
+{
+    stats = {};
+    QSqlQuery query(library_.db_);
+    query.setForwardOnly(true);
+    prepare(query, QStringLiteral(R"sql(
+        SELECT i.id,i.original_path,i.name,i.content_revision,i.file_size,i.modified_ms,v.dimension,v.payload
+        FROM image_semantic_vectors v JOIN images i ON i.id=v.image_id
+        WHERE i.status='active' AND v.model_key=? AND v.content_revision=i.content_revision
+    )sql"));
+    query.addBindValue(modelKey);
+    execute(query);
+    while (next(query)) {
+        const auto vector = decodePayload(query.value(6), query.value(7));
+        if (!vector)
+            continue;
+        const auto path = query.value(1).toString();
+        const auto bytes = query.value(4).toLongLong();
+        const auto modifiedMs = query.value(5).toLongLong();
+        const auto start = std::chrono::steady_clock::now();
+        const auto state = fileState(path, bytes, modifiedMs, true);
+        stats.elapsed += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start);
+        ++stats.checked;
+        if (state == FileState::Unreadable)
+            ++stats.unreadable;
+        else if (state == FileState::Changed)
+            ++stats.changed;
+        else
+            visit(query.value(0).toLongLong(), path, query.value(2).toString(), query.value(3).toLongLong(), *vector);
+    }
+}
+
+bool SemanticVectorStore::isCurrentFile(qint64 imageId, const QString &modelKey, qint64 contentRevision,
+                                        const QString &path) const
+{
+    QSqlQuery query(library_.db_);
+    prepare(query, QStringLiteral(R"sql(
+        SELECT i.file_size,i.modified_ms,v.dimension,v.payload
+        FROM image_semantic_vectors v JOIN images i ON i.id=v.image_id
+        WHERE i.id=? AND i.status='active' AND v.model_key=? AND v.content_revision=i.content_revision
+          AND i.content_revision=? AND i.original_path=?
+    )sql"));
+    query.addBindValue(imageId);
+    query.addBindValue(modelKey);
+    query.addBindValue(contentRevision);
+    query.addBindValue(path);
+    execute(query);
+    if (!next(query) || !decodePayload(query.value(2), query.value(3)))
+        return false;
+    const auto bytes = query.value(0).toLongLong();
+    const auto modifiedMs = query.value(1).toLongLong();
+    query.finish();
+    return fileState(path, bytes, modifiedMs, true) == FileState::Current;
+}
+
 SemanticBackfillResult SemanticVectorStore::backfill(
-    const QString &modelKey, const std::function<semantic::SemanticVector(const QString &)> &encodeImage) const
+    const QString &modelKey,
+    const std::function<std::optional<semantic::SemanticVector>(const QString &)> &encodeImage,
+    const SemanticBackfillControl &control) const
 {
     if (modelKey.size() != 64)
         throw std::invalid_argument("Model key must have 64 lowercase hexadecimal digits");
@@ -262,52 +334,88 @@ SemanticBackfillResult SemanticVectorStore::backfill(
         throw std::invalid_argument("Image encoder must not be empty");
 
     SemanticBackfillResult result;
+    const auto stop = [&] {
+        return (result.cancelled = control.stopRequested && control.stopRequested());
+    };
+    if (stop())
+        return result;
+    qint64 total = 0, processed = 0;
+    if (control.progress) {
+        QSqlQuery query(library_.db_);
+        prepare(query, QStringLiteral("SELECT count(*) FROM images WHERE status='active'"));
+        execute(query);
+        if (next(query))
+            total = query.value(0).toLongLong();
+        query.finish();
+        control.progress(processed, total);
+    }
+
+    const auto process = [&](const Source &source) {
+        const auto state = fileState(source);
+        if (state == FileState::Unreadable) {
+            recordFailure(result, source.id, QStringLiteral("原图不存在或无法读取。"));
+            return;
+        }
+        if (state == FileState::Changed) {
+            ++result.stale;
+            return;
+        }
+        if (decodePayload(source.dimension, source.payload)) {
+            ++result.skipped;
+            return;
+        }
+
+        QByteArray payload;
+        QString error;
+        bool unsupported = false;
+        try {
+            const auto encoded = encodeImage(source.path);
+            if (encoded) {
+                payload = encodePayload(*encoded);
+                if (payload.isEmpty())
+                    error = QStringLiteral("编码器未返回有效的单位向量。");
+            } else {
+                unsupported = true;
+            }
+        } catch (const std::bad_alloc &) {
+            throw;
+        } catch (const std::exception &ex) {
+            error = QString::fromUtf8(ex.what());
+        }
+
+        if (stop())
+            return;
+        if (fileState(source) != FileState::Current) {
+            ++result.stale;
+        } else if (unsupported) {
+            ++result.unsupported;
+        } else if (payload.isEmpty()) {
+            recordFailure(result, source.id, error.isEmpty() ? QStringLiteral("图像编码失败。") : error);
+        } else if (saveCurrent(library_.db_, source, modelKey, payload)) {
+            ++result.encoded;
+        } else {
+            ++result.stale;
+        }
+    };
+
     std::optional<qint64> afterId;
-    for (;;) {
+    while (!stop()) {
         // Copy a bounded page and close its SQL query before calling the encoder.
         const auto page = readPage(library_.db_, modelKey, afterId);
         if (page.empty())
-            return result;
+            break;
         afterId = page.back().id;
-
         for (const auto &source : page) {
-            const auto state = fileState(source);
-            if (state == FileState::Unreadable) {
-                recordFailure(result, source.id, QStringLiteral("原图不存在或无法读取。"));
-                continue;
-            }
-            if (state == FileState::Changed) {
-                ++result.stale;
-                continue;
-            }
-            if (decodePayload(source.dimension, source.payload)) {
-                ++result.skipped;
-                continue;
-            }
-
-            QByteArray payload;
-            QString error;
-            try {
-                payload = encodePayload(encodeImage(source.path));
-                if (payload.isEmpty())
-                    error = QStringLiteral("编码器未返回有效的单位向量。");
-            } catch (const std::bad_alloc &) {
-                throw;
-            } catch (const std::exception &ex) {
-                error = QString::fromUtf8(ex.what());
-            }
-
-            if (fileState(source) != FileState::Current) {
-                ++result.stale;
-            } else if (payload.isEmpty()) {
-                recordFailure(result, source.id, error.isEmpty() ? QStringLiteral("图像编码失败。") : error);
-            } else if (saveCurrent(library_.db_, source, modelKey, payload)) {
-                ++result.encoded;
-            } else {
-                ++result.stale;
-            }
+            if (stop())
+                return result;
+            process(source);
+            if (result.cancelled)
+                return result;
+            if (control.progress)
+                control.progress(++processed, total);
         }
     }
+    return result;
 }
 
 } // namespace picmind

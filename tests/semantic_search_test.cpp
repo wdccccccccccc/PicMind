@@ -3,6 +3,7 @@
 #include "library/library.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QFile>
@@ -36,8 +37,10 @@ namespace {
 
 using picmind::ImageRecord;
 using picmind::Library;
+using picmind::SemanticFileCheckStats;
 using picmind::SemanticSearchHit;
 using picmind::SemanticVectorStore;
+using picmind::revalidateSemanticHits;
 using picmind::searchSemantic;
 using picmind::semantic::SemanticVector;
 
@@ -326,6 +329,104 @@ void testRankingAndFiltering()
     require(db.rows(snapshotSql) == before, QStringLiteral("Read-only search changed the semantic table"));
 }
 
+void testFreshnessBeforeRankingAndApply()
+{
+    Fixture fixture;
+    QStringList paths;
+    for (int i = 0; i < 28; ++i) {
+        paths.append(fixture.path(QStringLiteral("原图 %1.bmp").arg(i)));
+        writeBmp(paths.back(), qRgb(i, 0, 0));
+    }
+    checkImport(fixture.directory, paths);
+    const auto encoder = [&](const QString &path) {
+        return paths.indexOf(QDir::cleanPath(path)) < 4 ? vector(1.0f) : vector(0.6f, 0.8f);
+    };
+    Library writer(fixture.directory);
+    const SemanticVectorStore writerStore(writer);
+    const auto records = importedRecords(writer, paths);
+    require(writerStore.backfill(modelA, encoder).encoded == paths.size(), QStringLiteral("Could not seed model A"));
+    require(writerStore.backfill(modelB, encoder).encoded == paths.size(), QStringLiteral("Could not seed model B"));
+
+    Library reader(fixture.directory, Library::OpenMode::ExistingReadOnly);
+    const SemanticVectorStore store(reader);
+    const auto query = vector(1.0f);
+    constexpr std::size_t topK = 20;
+    SemanticFileCheckStats stats;
+    const auto snapshot = searchSemantic(store, modelA, query, topK);
+    compareHits(searchSemantic(store, modelA, query, topK, stats), snapshot, topK, 0.0);
+    require(stats.checked == 28 && stats.changed == 0 && stats.unreadable == 0 && stats.elapsed.count() > 0,
+            QStringLiteral("Unexpected initial file-check metrics"));
+
+    require(QFile::remove(paths[0]), QStringLiteral("Could not remove source"));
+    require(QFile::remove(paths[1]) && QDir().mkdir(paths[1]), QStringLiteral("Could not replace source with directory"));
+    {
+        const QFileInfo original(paths[2]);
+        const auto originalTime = original.lastModified();
+        const auto originalSize = original.size();
+        QFile file(paths[2]);
+        require(file.open(QIODevice::ReadWrite) && file.resize(originalSize + 1),
+                QStringLiteral("Could not change source size"));
+        file.close();
+        require(file.open(QIODevice::ReadWrite) &&
+                    file.setFileTime(originalTime, QFileDevice::FileModificationTime),
+                QStringLiteral("Could not restore mtime after changing source size"));
+        file.close();
+        require(QFileInfo(paths[2]).lastModified() == originalTime, QStringLiteral("Source size fixture changed mtime"));
+    }
+    {
+        const auto originalTime = QFileInfo(paths[3]).lastModified();
+        QFile file(paths[3]);
+        require(file.open(QIODevice::ReadWrite) &&
+                    file.setFileTime(originalTime.addSecs(60), QFileDevice::FileModificationTime),
+                QStringLiteral("Could not change source mtime without changing size"));
+    }
+    compareHits(searchSemantic(store, modelA, query, topK), snapshot, topK, 0.0);
+    const std::vector<ImageRecord> freshRecords(records.begin() + 4, records.end());
+    const std::vector<SemanticVector> freshVectors(freshRecords.size(), vector(0.6f, 0.8f));
+    const auto hits = searchSemantic(store, modelA, query, topK, stats);
+    compareHits(hits, referenceRanking(query, freshRecords, freshVectors), topK, 1e-12);
+    require(stats.checked == 28 && stats.unreadable == 2 && stats.changed == 2 && stats.elapsed.count() > 0,
+            QStringLiteral("File-check metrics did not isolate unreadable and changed sources"));
+    require(revalidateSemanticHits(store, modelA, hits), QStringLiteral("Fresh hits failed pre-apply validation"));
+    require(!revalidateSemanticHits(store, modelB, hits), QStringLiteral("A model switch accepted old-model hits"));
+    require(!revalidateSemanticHits(store, modelA, snapshot), QStringLiteral("Unchecked hits passed validation"));
+
+    const TestDatabase db(fixture.directory);
+    const auto &revisionHit = hits.at(0);
+    db.exec(QStringLiteral("UPDATE images SET content_revision=content_revision+1 WHERE id=?"),
+            {revisionHit.imageId});
+    require(writerStore.backfill(modelA, encoder).encoded == 1 && store.loadCurrent(revisionHit.imageId, modelA),
+            QStringLiteral("Could not repopulate a vector for the new revision"));
+    require(!revalidateSemanticHits(store, modelA, {revisionHit}),
+            QStringLiteral("A concurrent revision bump with a valid new vector accepted a stale hit"));
+    require(!revalidateSemanticHits(store, modelA, hits), QStringLiteral("A stale hit did not invalidate the batch"));
+
+    const auto &inactiveHit = hits.at(1);
+    db.exec(QStringLiteral("UPDATE images SET status='inactive' WHERE id=?"), {inactiveHit.imageId});
+    db.exec(QStringLiteral("INSERT INTO image_semantic_vectors "
+                           "(image_id, model_key, content_revision, dimension, payload) "
+                           "SELECT ?, model_key, ?, dimension, payload FROM image_semantic_vectors "
+                           "WHERE image_id=? AND model_key=?"),
+            {inactiveHit.imageId, inactiveHit.contentRevision, revisionHit.imageId, modelA});
+    require(!revalidateSemanticHits(store, modelA, {inactiveHit}),
+            QStringLiteral("A concurrent inactivation with a valid vector accepted a stale hit"));
+
+    const auto &evictedHit = hits.at(2);
+    db.exec(QStringLiteral("DELETE FROM image_semantic_vectors WHERE model_key=? AND image_id=?"),
+            {modelA, evictedHit.imageId});
+    require(store.loadCurrent(evictedHit.imageId, modelB) && !revalidateSemanticHits(store, modelA, {evictedHit}),
+            QStringLiteral("An unrelated cached model allowed an evicted result to pass"));
+
+    const auto &diskHit = hits.at(3);
+    require(QFile::remove(diskHit.path), QStringLiteral("Could not remove a selected source after search"));
+    require(!revalidateSemanticHits(store, modelA, {diskHit}),
+            QStringLiteral("A file removed after ranking passed pre-apply validation"));
+    require(revalidateSemanticHits(store, modelA, {hits.at(4)}),
+            QStringLiteral("An unaffected result no longer passes pre-apply validation"));
+    require(searchSemantic(store, modelA, query, topK, stats).size() == topK,
+            QStringLiteral("A new search could not replenish Top-20 after concurrent changes"));
+}
+
 void testReadOnlyOpeningAndSqlFailure()
 {
     Fixture fixture;
@@ -434,6 +535,12 @@ void testRealEncoderAndCli(const QString &astronaut, const QString &modelDir, co
         const SemanticVectorStore store(library);
         compareHits(searchSemantic(store, key, query, topK), reference, topK, 1e-6);
         compareHits(searchSemantic(store, key, query, reference.size()), reference, reference.size(), 1e-6);
+        SemanticFileCheckStats stats;
+        const auto fresh = searchSemantic(store, key, query, topK, stats);
+        compareHits(fresh, reference, topK, 1e-6);
+        require(stats.checked == paths.size() && stats.unreadable == 0 && stats.changed == 0 &&
+                    revalidateSemanticHits(store, key, fresh), QStringLiteral("Real-model freshness check failed"));
+        qInfo() << "Original-file checks:" << stats.checked << "sources in" << stats.elapsed.count() << "ns";
     }
 
     const QStringList args{fixture.directory, modelDir, vocab, text, QString::number(topK)};
@@ -490,6 +597,8 @@ void testRealEncoderAndCli(const QString &astronaut, const QString &modelDir, co
         benchmarkArgs[6] = benchmarkArgs[7] = benchmarkArgs[8] = QStringLiteral("4");
         runCli(benchmark, benchmarkArgs, false);
     }
+    require(QFile::remove(reference[1].path), QStringLiteral("Could not remove the generated CLI result fixture"));
+    require(runCli(cli, args) == output, QStringLiteral("CLI changed its database snapshot after source removal"));
 }
 #endif
 
@@ -507,6 +616,7 @@ int main(int argc, char *argv[])
         require(args.size() == 1, QStringLiteral("Usage: %1").arg(args.value(0)));
 #endif
         testRankingAndFiltering();
+        testFreshnessBeforeRankingAndApply();
         testReadOnlyOpeningAndSqlFailure();
 #ifdef PICMIND_TEST_REAL_SEMANTIC
         testRealEncoderAndCli(args[1], args[2], args[3], args[4], args.value(5));

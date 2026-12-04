@@ -3,6 +3,7 @@
 #include "../library/library.h"
 #include "search/duplicate_search.h"
 #include "search/visual_search.h"
+#include "db/feature_store.h"
 
 #ifdef PICMIND_SEMANTIC_UI
 #include "db/semantic_vector_store.h"
@@ -10,20 +11,25 @@
 
 #include <QLineEdit>
 #include <QSettings>
+#include <QTemporaryFile>
 
 #include <filesystem>
+#include <string_view>
 #endif
 
 #include <QAbstractListModel>
+#include <QAction>
 #include <QCache>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -34,6 +40,8 @@
 #include <QLabel>
 #include <QListView>
 #include <QListWidget>
+#include <QMenu>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
@@ -42,6 +50,7 @@
 #include <QPromise>
 #include <QPushButton>
 #include <QSet>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -54,6 +63,7 @@
 
 #include <atomic>
 #include <exception>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -260,6 +270,30 @@ struct VisualJobResult {
     QImage queryPreview;
 };
 
+struct FeatureCounts {
+    qint64 added = 0, reused = 0, skipped = 0, stale = 0, failed = 0;
+
+    QString text() const
+    {
+        return QStringLiteral("新增 %1，复用 %2，跳过 %3，过期 %4，失败 %5")
+            .arg(added).arg(reused).arg(skipped).arg(stale).arg(failed);
+    }
+};
+
+enum class MaintenanceKind { Refresh, RemoveMissing, RemoveSelected };
+
+struct MaintenanceResult {
+    SourceRefreshResult refresh;
+    MissingRemovalResult removal;
+};
+
+struct FeatureJobResult {
+    FeatureCounts visual, semantic;
+    bool semanticStarted = false;
+    bool cancelled = false;
+    QString error;
+};
+
 #ifdef PICMIND_SEMANTIC_UI
 const auto semanticDirectoryKey = QStringLiteral("semantic/modelDirectory");
 
@@ -268,10 +302,34 @@ struct SemanticModel {
     std::unique_ptr<semantic::SemanticEncoder> encoder;
 };
 
+struct SemanticModelLoadResult {
+    std::shared_ptr<SemanticModel> model;
+    QString error;
+};
+
+std::optional<semantic::SemanticVector> encodeSemanticImage(SemanticModel &model, const QString &path)
+{
+    try {
+        return model.encoder->encodeImage(std::filesystem::path(path.toStdU16String()));
+    } catch (const semantic::SemanticError &error) {
+        // The encoder distinguishes unsupported modes in its image-read diagnostics.
+        const std::string_view description(error.what());
+        if (error.code() == semantic::SemanticErrorCode::ImageReadFailed &&
+            (description.find("Unsupported PNG") != std::string_view::npos ||
+             description.find("Unsupported JPEG") != std::string_view::npos ||
+             (description.find("Unsupported image format") != std::string_view::npos &&
+              !QImageReader::imageFormat(path).isEmpty())))
+            return std::nullopt;
+        throw;
+    }
+}
+
 struct SemanticJobResult {
+    std::vector<SemanticSearchHit> hits;
     QList<ImageRecord> records;
     QList<double> scores;
-    QString status;
+    QString modelKey, status;
+    quint64 generation = 0;
 };
 #endif
 
@@ -307,7 +365,9 @@ public:
     DuplicateResult result;
 };
 
-void showDuplicateDialog(QWidget *parent, const QString &directory, const QList<ImageRecord> &records)
+QDialog *showDuplicateDialog(QWidget *parent, const QString &directory, const QList<ImageRecord> &records,
+                             QThreadPool *pool, const std::shared_ptr<std::atomic_bool> &stopped,
+                             const std::function<void(bool)> &runningChanged)
 {
     auto *dialog = new QDialog(parent);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -361,9 +421,7 @@ void showDuplicateDialog(QWidget *parent, const QString &directory, const QList<
     layout->addWidget(close);
 
     using Scan = std::pair<DuplicateResult, QString>;
-    auto *watcher = new QFutureWatcher<Scan>(dialog);
     auto *previewWatcher = new QFutureWatcher<PreviewResult>(dialog);
-    auto stopped = std::make_shared<std::atomic_bool>(false);
     auto paths = std::make_shared<std::unordered_map<qint64, ImageRecord>>();
     for (const auto &record : records)
         paths->emplace(record.id, record);
@@ -383,28 +441,34 @@ void showDuplicateDialog(QWidget *parent, const QString &directory, const QList<
         cancelButton->setEnabled(true);
         model->replace({});
         status->setText(QStringLiteral("正在后台扫描…"));
-        watcher->setFuture(QtConcurrent::run([directory, limit = threshold->value(), stopped]() -> Scan {
+        runningChanged(true);
+        auto *watcher = new QFutureWatcher<Scan>(parent);
+        QObject::connect(watcher, &QFutureWatcher<Scan>::finished, dialog, [=] {
+            scan->setEnabled(true);
+            threshold->setEnabled(true);
+            cancelButton->setEnabled(false);
+            auto [result, error] = watcher->future().takeResult();
+            if (stopped->load() || result.canceled) {
+                status->setText(QStringLiteral("扫描已取消，未显示部分结果。"));
+            } else if (!error.isEmpty()) {
+                status->setText(QStringLiteral("扫描失败：%1").arg(error));
+            } else {
+                status->setText(QStringLiteral("精确重复组：%1；近似重复对：%2；跳过图片：%3")
+                                    .arg(result.exactGroups.size()).arg(result.nearPairs.size()).arg(result.skipped));
+                model->replace(std::move(result));
+            }
+        });
+        QObject::connect(watcher, &QFutureWatcher<Scan>::finished, parent, [=] {
+            runningChanged(false);
+            watcher->deleteLater();
+        });
+        watcher->setFuture(QtConcurrent::run(pool, [directory, limit = threshold->value(), stopped]() -> Scan {
             try {
                 return {findDuplicates(directory, limit, [stopped] { return stopped->load(); }), {}};
             } catch (const std::exception &error) {
                 return {{}, QString::fromUtf8(error.what())};
             }
         }));
-    });
-    QObject::connect(watcher, &QFutureWatcher<Scan>::finished, dialog, [=] {
-        scan->setEnabled(true);
-        threshold->setEnabled(true);
-        cancelButton->setEnabled(false);
-        auto [result, error] = watcher->future().takeResult();
-        if (stopped->load() || result.canceled) {
-            status->setText(QStringLiteral("扫描已取消，未显示部分结果。"));
-        } else if (!error.isEmpty()) {
-            status->setText(QStringLiteral("扫描失败：%1").arg(error));
-        } else {
-            status->setText(QStringLiteral("精确重复组：%1；近似重复对：%2；跳过图片：%3")
-                                .arg(result.exactGroups.size()).arg(result.nearPairs.size()).arg(result.skipped));
-            model->replace(std::move(result));
-        }
     });
     QObject::connect(results->selectionModel(), &QItemSelectionModel::currentChanged, dialog, [=](const QModelIndex &index) {
         images->clear();
@@ -457,6 +521,7 @@ void showDuplicateDialog(QWidget *parent, const QString &directory, const QList<
             preview->showImage(result.image);
     });
     dialog->open();
+    return dialog;
 }
 
 QStringList localDropPaths(const QMimeData *mimeData)
@@ -485,15 +550,30 @@ QString imageFileFilter()
 } // namespace
 
 struct MainWindow::Ui {
-    explicit Ui(const QString &directory)
-        : dataDirectory(QDir(directory).absolutePath()), library(dataDirectory)
+    explicit Ui(const QString &directory, Library::OpenMode mode)
+        : dataDirectory(QDir(directory).absolutePath()), library(std::make_unique<Library>(directory, mode)),
+          libraryWritable(mode != Library::OpenMode::ExistingReadOnly)
     {
         importPool.setMaxThreadCount(1);
         previewPool.setMaxThreadCount(1);
     }
 
     QString dataDirectory;
-    Library library;
+    std::unique_ptr<Library> library;
+    bool libraryWritable;
+    QAction *librarySwitch = nullptr;
+    QAction *refreshSources = nullptr;
+    QPushButton *removeImage = nullptr;
+    QPushButton *maintenanceStop = nullptr;
+    QMessageBox *missingConfirmation = nullptr;
+    QFutureWatcher<MaintenanceResult> *maintenanceWatcher = nullptr;
+    std::shared_ptr<std::atomic_bool> maintenanceCancel;
+    MaintenanceKind maintenanceKind = MaintenanceKind::Refresh;
+    QString refreshSummary;
+    QLabel *libraryLocation = nullptr;
+    bool duplicateOpen = false;
+    bool duplicateRunning = false;
+    std::shared_ptr<std::atomic_bool> duplicateCancel;
     QListWidget *navigation = nullptr;
     QPushButton *importFiles = nullptr;
     QPushButton *importDirectory = nullptr;
@@ -507,6 +587,9 @@ struct MainWindow::Ui {
     QPushButton *favorite = nullptr;
     QLabel *galleryCount = nullptr;
     QPushButton *importDetails = nullptr;
+    QPushButton *importStop = nullptr;
+    QLabel *importGuide = nullptr;
+    std::shared_ptr<std::atomic_bool> importCancel;
     QFutureWatcher<ImportResult> *importWatcher = nullptr;
     QFutureWatcher<PreviewResult> *previewWatcher = nullptr;
     QThreadPool importPool;
@@ -521,6 +604,7 @@ struct MainWindow::Ui {
     quint64 decodingRevision = 0;
     QString previewPath;
     QPushButton *findSimilar = nullptr;
+    QPushButton *findDuplicates = nullptr;
     QPushButton *visualRescan = nullptr;
     QWidget *visualBar = nullptr;
     QPushButton *visualBack = nullptr;
@@ -537,12 +621,30 @@ struct MainWindow::Ui {
     bool visualRunning = false;
     bool visualForce = false;
     bool closing = false;
+    QPushButton *generateFeatures = nullptr;
+    QPushButton *featureStop = nullptr;
+    QLabel *featureStatus = nullptr;
+    QFutureWatcher<FeatureJobResult> *featureWatcher = nullptr;
+    std::shared_ptr<std::atomic_bool> featureCancel;
+    bool generating = false;
     bool semanticActive = false;
     bool semanticRunning = false;
-    bool semanticBusy() const { return semanticActive || semanticRunning; }
+    bool modelLoading = false;
+    bool taskRunning() const
+    {
+        return importing || visualRunning || generating || semanticRunning || modelLoading || duplicateRunning
+            || maintenanceCancel || missingConfirmation;
+    }
+    bool canStartGalleryTask() const
+    {
+        return !closing && !taskRunning() && !duplicateOpen && !queryId && !semanticActive;
+    }
 #ifdef PICMIND_SEMANTIC_UI
-    QSettings semanticSettings{QStringLiteral("PicMind"), QStringLiteral("PicMind")};
-    QString semanticDirectory = semanticSettings.value(semanticDirectoryKey).toString();
+    QSettings semanticSettings{QSettings::defaultFormat(), QSettings::UserScope,
+                               QStringLiteral("PicMind"), QStringLiteral("PicMind")};
+    QString semanticDirectory;
+    QString pendingModelDirectory;
+    QString pendingInitialImport;
     QLineEdit *semanticQuery = nullptr;
     QPushButton *semanticSearch = nullptr;
     QPushButton *semanticChoose = nullptr;
@@ -550,13 +652,15 @@ struct MainWindow::Ui {
     QLabel *semanticModelStatus = nullptr;
     QLabel *semanticStatus = nullptr;
     QFutureWatcher<SemanticJobResult> *semanticWatcher = nullptr;
-    std::shared_ptr<SemanticModel> semanticModel = std::make_shared<SemanticModel>();
+    QFutureWatcher<SemanticModelLoadResult> *modelWatcher = nullptr;
+    std::shared_ptr<SemanticModel> semanticModel;
     qint64 semanticPreviousId = 0;
+    quint64 semanticGeneration = 0;
 #endif
 };
 
-MainWindow::MainWindow(const QString &dataDirectory)
-    : ui_(std::make_unique<Ui>(dataDirectory))
+MainWindow::MainWindow(const QString &dataDirectory, Library::OpenMode mode)
+    : ui_(std::make_unique<Ui>(dataDirectory, mode))
 {
     setWindowTitle(QStringLiteral("PicMind 图片管理"));
     setObjectName(QStringLiteral("mainWindow"));
@@ -566,6 +670,19 @@ MainWindow::MainWindow(const QString &dataDirectory)
     auto *central = new QWidget(this);
     setCentralWidget(central);
     auto *layout = new QVBoxLayout(central);
+    auto *libraryMenu = menuBar()->addMenu(QStringLiteral("图库"));
+    ui_->librarySwitch = libraryMenu->addAction(QStringLiteral("创建或打开图库…"));
+    ui_->librarySwitch->setObjectName(QStringLiteral("switchLibraryAction"));
+    ui_->refreshSources = libraryMenu->addAction(QStringLiteral("刷新原图目录"));
+    ui_->refreshSources->setObjectName(QStringLiteral("refreshSourcesAction"));
+    connect(ui_->refreshSources, &QAction::triggered, this, [this] { startMaintenance(); });
+    ui_->libraryLocation = new QLabel(central);
+    ui_->libraryLocation->setObjectName(QStringLiteral("libraryLocationLabel"));
+    ui_->libraryLocation->setTextFormat(Qt::PlainText);
+    ui_->libraryLocation->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    ui_->libraryLocation->setWordWrap(true);
+    ui_->libraryLocation->setText(QStringLiteral("图库存储：%1").arg(QDir::toNativeSeparators(ui_->dataDirectory)));
+    layout->addWidget(ui_->libraryLocation);
     auto *actions = new QHBoxLayout;
     layout->addLayout(actions);
 
@@ -581,25 +698,56 @@ MainWindow::MainWindow(const QString &dataDirectory)
     ui_->findSimilar = new QPushButton(QStringLiteral("查找相似图片"), central);
     ui_->findSimilar->setObjectName(QStringLiteral("findSimilarButton"));
     actions->addWidget(ui_->findSimilar);
+    ui_->generateFeatures = new QPushButton(QStringLiteral("生成搜索特征"), central);
+    ui_->generateFeatures->setObjectName(QStringLiteral("generateFeaturesButton"));
+    actions->addWidget(ui_->generateFeatures);
     ui_->visualRescan = new QPushButton(QStringLiteral("重新扫描并更新视觉特征"), central);
     ui_->visualRescan->setObjectName(QStringLiteral("visualRescanButton"));
     actions->addWidget(ui_->visualRescan);
     auto *findDuplicatesButton = new QPushButton(QStringLiteral("重复图片检测"), central);
+    ui_->findDuplicates = findDuplicatesButton;
     findDuplicatesButton->setObjectName(QStringLiteral("findDuplicatesButton"));
     actions->addWidget(findDuplicatesButton);
     connect(findDuplicatesButton, &QPushButton::clicked, this, [this] {
-        if (ui_->importing || ui_->visualRunning || ui_->semanticBusy()) {
+        if (!ui_->canStartGalleryTask()) {
             statusBar()->showMessage(QStringLiteral("请等待当前图库任务结束后再扫描重复图片。"), 5000);
             return;
         }
         QString error;
-        const auto records = ui_->library.images(error);
-        if (error.isEmpty())
-            showDuplicateDialog(this, ui_->dataDirectory, records);
-        else
+        const auto records = ui_->library->images(error);
+        if (!error.isEmpty()) {
             statusBar()->showMessage(error, 5000);
+            return;
+        }
+        ui_->duplicateOpen = true;
+        ui_->duplicateCancel = std::make_shared<std::atomic_bool>(false);
+        auto *dialog = showDuplicateDialog(this, ui_->dataDirectory, records, &ui_->importPool, ui_->duplicateCancel,
+            [this](bool running) {
+                ui_->duplicateRunning = running;
+                if (ui_->closing && !running) {
+                    close();
+                    return;
+                }
+                updateFavoriteButton();
+            });
+        connect(dialog, &QDialog::finished, this, [this] {
+            ui_->duplicateOpen = false;
+            updateFavoriteButton();
+        });
+        updateFavoriteButton();
     });
     actions->addStretch();
+    ui_->importGuide = new QLabel(central);
+    ui_->importGuide->setObjectName(QStringLiteral("importGuideLabel"));
+    ui_->importGuide->setWordWrap(true);
+    ui_->importGuide->hide();
+    layout->addWidget(ui_->importGuide);
+    ui_->featureStatus = new QLabel(central);
+    ui_->featureStatus->setObjectName(QStringLiteral("featureGenerationStatus"));
+    ui_->featureStatus->setTextFormat(Qt::PlainText);
+    ui_->featureStatus->setWordWrap(true);
+    ui_->featureStatus->hide();
+    layout->addWidget(ui_->featureStatus);
 
 #ifdef PICMIND_SEMANTIC_UI
     auto *semanticControls = new QHBoxLayout;
@@ -611,7 +759,8 @@ MainWindow::MainWindow(const QString &dataDirectory)
     ui_->semanticSearch = new QPushButton(QStringLiteral("中文检索"), central);
     ui_->semanticSearch->setObjectName(QStringLiteral("semanticSearchButton"));
     semanticControls->addWidget(ui_->semanticSearch);
-    ui_->semanticChoose = new QPushButton(QStringLiteral("选择模型目录…"), central);
+    ui_->semanticChoose = new QPushButton(QStringLiteral("选择／重载模型…"), central);
+    ui_->semanticChoose->setToolTip(QStringLiteral("替换模型文件后，请重新选择同一个目录以加载新版本。"));
     ui_->semanticChoose->setObjectName(QStringLiteral("semanticModelButton"));
     semanticControls->addWidget(ui_->semanticChoose);
     ui_->semanticBack = new QPushButton(QStringLiteral("返回图库"), central);
@@ -629,8 +778,11 @@ MainWindow::MainWindow(const QString &dataDirectory)
     ui_->semanticStatus->setWordWrap(true);
     ui_->semanticStatus->hide();
     layout->addWidget(ui_->semanticStatus);
-    updateSemanticModelStatus();
+    ui_->semanticModelStatus->setText(QStringLiteral("尚未配置语义模型。请选择可信的本地 Chinese-CLIP 模型目录。"));
+    ui_->modelWatcher = new QFutureWatcher<SemanticModelLoadResult>(this);
+    connect(ui_->modelWatcher, &QFutureWatcher<SemanticModelLoadResult>::finished, this, &MainWindow::finishSemanticModelLoad);
     ui_->semanticWatcher = new QFutureWatcher<SemanticJobResult>(this);
+    ui_->semanticWatcher->setObjectName(QStringLiteral("semanticSearchWatcher"));
     connect(ui_->semanticWatcher, &QFutureWatcher<SemanticJobResult>::finished, this, &MainWindow::finishSemanticSearch);
     connect(ui_->semanticQuery, &QLineEdit::returnPressed, this, &MainWindow::startSemanticSearch);
     connect(ui_->semanticSearch, &QPushButton::clicked, this, &MainWindow::startSemanticSearch);
@@ -737,6 +889,14 @@ MainWindow::MainWindow(const QString &dataDirectory)
     ui_->favorite = new QPushButton(QStringLiteral("添加收藏"), previewPanel);
     ui_->favorite->setObjectName(QStringLiteral("favoriteButton"));
     previewLayout->addWidget(ui_->favorite);
+    ui_->removeImage = new QPushButton(QStringLiteral("从图库移出"), previewPanel);
+    ui_->removeImage->setObjectName(QStringLiteral("removeImageButton"));
+    ui_->removeImage->setToolTip(QStringLiteral("仅移出图库记录，不删除或移动原图。"));
+    previewLayout->addWidget(ui_->removeImage);
+    connect(ui_->removeImage, &QPushButton::clicked, this, [this] {
+        if (const auto *record = ui_->model->record(ui_->gallery->currentIndex()))
+            startMaintenance({}, record->id);
+    });
 
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 3);
@@ -744,6 +904,27 @@ MainWindow::MainWindow(const QString &dataDirectory)
     splitter->setSizes({116, 540, 380});
 
     statusBar()->setObjectName(QStringLiteral("galleryStatusBar"));
+    ui_->maintenanceStop = new QPushButton(QStringLiteral("停止维护"), this);
+    ui_->maintenanceStop->setObjectName(QStringLiteral("maintenanceStopButton"));
+    statusBar()->addPermanentWidget(ui_->maintenanceStop);
+    ui_->maintenanceStop->hide();
+    connect(ui_->maintenanceStop, &QPushButton::clicked, this, &MainWindow::stopMaintenance);
+    ui_->maintenanceWatcher = new QFutureWatcher<MaintenanceResult>(this);
+    connect(ui_->maintenanceWatcher, &QFutureWatcher<MaintenanceResult>::finished, this, &MainWindow::finishMaintenance);
+    ui_->importStop = new QPushButton(QStringLiteral("停止导入"), this);
+    ui_->importStop->setObjectName(QStringLiteral("importStopButton"));
+    statusBar()->addPermanentWidget(ui_->importStop);
+    ui_->importStop->hide();
+    connect(ui_->importStop, &QPushButton::clicked, this, &MainWindow::stopImport);
+    ui_->featureStop = new QPushButton(QStringLiteral("停止任务"), this);
+    ui_->featureStop->setObjectName(QStringLiteral("featureStopButton"));
+    statusBar()->addPermanentWidget(ui_->featureStop);
+    ui_->featureStop->hide();
+    ui_->featureWatcher = new QFutureWatcher<FeatureJobResult>(this);
+    ui_->featureWatcher->setObjectName(QStringLiteral("featureGenerationWatcher"));
+    connect(ui_->featureWatcher, &QFutureWatcher<FeatureJobResult>::finished, this, &MainWindow::finishFeatureGeneration);
+    connect(ui_->featureStop, &QPushButton::clicked, this, &MainWindow::stopFeatureGeneration);
+    connect(ui_->generateFeatures, &QPushButton::clicked, this, &MainWindow::startFeatureGeneration);
     ui_->importDetails = new QPushButton(QStringLiteral("导入详情"), this);
     ui_->importDetails->setObjectName(QStringLiteral("importDetailsButton"));
     statusBar()->addPermanentWidget(ui_->importDetails);
@@ -762,8 +943,10 @@ MainWindow::MainWindow(const QString &dataDirectory)
         ui_->previewRunning = false;
         if (ui_->decodingRevision != ui_->previewRevision) {
             startPreviewDecode();
+            updateVisualControls();
             return;
         }
+        updateVisualControls();
         if (result.image.isNull())
             ui_->preview->showText(result.error);
         else
@@ -800,6 +983,8 @@ MainWindow::MainWindow(const QString &dataDirectory)
                                            .arg(value).arg(ui_->visualWatcher->progressMaximum()));
     });
     connect(ui_->findSimilar, &QPushButton::clicked, this, [this] {
+        if (!ui_->canStartGalleryTask())
+            return;
         if (const auto *record = ui_->model->record(ui_->gallery->currentIndex())) {
             ui_->queryId = record->id;
             startVisualJob(false);
@@ -830,17 +1015,98 @@ MainWindow::MainWindow(const QString &dataDirectory)
     });
 
     reloadLibrary();
-    if (!ui_->libraryError.isEmpty())
+    if (!ui_->libraryError.isEmpty()) {
+        if (mode != Library::OpenMode::ReadWrite)
+            throw std::runtime_error(ui_->libraryError.toUtf8().constData());
         statusBar()->showMessage(ui_->libraryError);
+    }
+#ifdef PICMIND_SEMANTIC_UI
+    const auto configuredModel = ui_->semanticSettings.value(semanticDirectoryKey).toString();
+    if (!configuredModel.isEmpty())
+        loadSemanticModel(configuredModel);
+#endif
 }
 
 MainWindow::~MainWindow()
 {
     // Also cover programmatic destruction, which can bypass closeEvent().
+    if (ui_->maintenanceCancel)
+        ui_->maintenanceCancel->store(true);
+    if (ui_->importCancel)
+        ui_->importCancel->store(true);
     if (ui_->visualCancel)
         ui_->visualCancel->store(true);
+    if (ui_->featureCancel)
+        ui_->featureCancel->store(true);
+    if (ui_->duplicateCancel)
+        ui_->duplicateCancel->store(true);
     ui_->importPool.waitForDone();
     ui_->previewPool.waitForDone();
+}
+
+QAction *MainWindow::librarySwitchAction() const
+{
+    return ui_->librarySwitch;
+}
+
+bool MainWindow::canSwitchLibrary() const
+{
+    return !ui_->closing && !ui_->taskRunning() && !ui_->duplicateOpen && !ui_->previewRunning;
+}
+
+bool MainWindow::switchLibrary(const QString &dataDirectory, Library::OpenMode mode, QString &error)
+{
+    error.clear();
+    if (!canSwitchLibrary()) {
+        error = QStringLiteral("请等待当前图库任务结束后再切换。");
+        return false;
+    }
+    std::unique_ptr<Library> candidate;
+    QList<ImageRecord> records;
+    try {
+        candidate = std::make_unique<Library>(dataDirectory, mode);
+        records = candidate->images(error);
+        if (!error.isEmpty()) {
+            error = QStringLiteral("读取图库失败：%1").arg(error);
+            return false;
+        }
+    } catch (const std::exception &failure) {
+        error = QString::fromUtf8(failure.what());
+        return false;
+    }
+
+    ui_->dataDirectory = QDir(dataDirectory).absolutePath();
+    ui_->library = std::move(candidate);
+    ui_->libraryWritable = mode != Library::OpenMode::ExistingReadOnly;
+    ui_->libraryLocation->setText(QStringLiteral("图库存储：%1").arg(QDir::toNativeSeparators(ui_->dataDirectory)));
+    ui_->libraryError.clear();
+    ui_->queryId = 0;
+    ui_->visualFailures.clear();
+    ui_->queryPreview->hide();
+    ui_->visualStatus->hide();
+    ui_->visualDetails->hide();
+#ifdef PICMIND_SEMANTIC_UI
+    ++ui_->semanticGeneration;
+    ui_->semanticActive = false;
+    ui_->semanticPreviousId = 0;
+    ui_->semanticStatus->hide();
+#endif
+    ui_->lastImport = {};
+    ui_->importSummary.clear();
+    ui_->importDetails->hide();
+    ui_->importGuide->hide();
+    ui_->featureStatus->hide();
+    ui_->generateFeatures->setText(QStringLiteral("生成搜索特征"));
+    ui_->updatingGallery = true;
+    {
+        const QSignalBlocker block(ui_->navigation);
+        ui_->navigation->setCurrentRow(0);
+    }
+    ui_->model->setFavoritesOnly(false);
+    ui_->model->replaceRecords(std::move(records));
+    updateGallery(0);
+    statusBar()->showMessage(QStringLiteral("已打开图库。"), 5000);
+    return true;
 }
 
 void MainWindow::reloadLibrary()
@@ -850,6 +1116,7 @@ void MainWindow::reloadLibrary()
     qint64 id = record ? record->id : 0;
 #ifdef PICMIND_SEMANTIC_UI
     if (std::exchange(ui_->semanticActive, false)) {
+        ++ui_->semanticGeneration;
         id = ui_->semanticPreviousId;
         ui_->semanticStatus->hide();
         ui_->updatingGallery = true;
@@ -858,7 +1125,7 @@ void MainWindow::reloadLibrary()
     }
 #endif
     QString error;
-    auto records = ui_->library.images(error);
+    auto records = ui_->library->images(error);
     if (!error.isEmpty()) {
         ui_->libraryError = QStringLiteral("读取图库失败：%1").arg(error);
         updateGallery(oldRow);
@@ -925,6 +1192,7 @@ void MainWindow::startPreviewDecode()
     if (ui_->previewRunning || ui_->previewPath.isEmpty())
         return;
     ui_->previewRunning = true;
+    ui_->librarySwitch->setEnabled(false);
     ui_->decodingRevision = ui_->previewRevision;
     // Only the latest selection is queued after the current decode returns.
     ui_->previewWatcher->setFuture(QtConcurrent::run(&ui_->previewPool, [path = ui_->previewPath] {
@@ -947,7 +1215,9 @@ void MainWindow::updateFavoriteButton()
 {
     const auto *record = ui_->model->record(ui_->gallery->currentIndex());
     updateVisualControls();
-    ui_->favorite->setEnabled(record && !ui_->importing && !ui_->visualRunning && !ui_->queryId && !ui_->semanticBusy());
+    ui_->favorite->setEnabled(record && ui_->canStartGalleryTask());
+    ui_->removeImage->setVisible(!ui_->queryId && !ui_->semanticActive);
+    ui_->removeImage->setEnabled(record && ui_->libraryWritable && ui_->canStartGalleryTask());
     ui_->favorite->setText(record && record->favorite ? QStringLiteral("取消收藏") : QStringLiteral("添加收藏"));
 }
 
@@ -955,11 +1225,11 @@ void MainWindow::toggleFavorite()
 {
     const QModelIndex index = ui_->gallery->currentIndex();
     const auto *record = ui_->model->record(index);
-    if (!record || ui_->importing || ui_->visualRunning || ui_->queryId || ui_->semanticBusy())
+    if (!record || !ui_->canStartGalleryTask())
         return;
     const bool favorite = !record->favorite;
     QString error;
-    if (!ui_->library.setFavorite(record->id, favorite, error)) {
+    if (!ui_->library->setFavorite(record->id, favorite, error)) {
         statusBar()->showMessage(QStringLiteral("无法保存收藏：%1").arg(error), 8000);
         return;
     }
@@ -977,10 +1247,14 @@ void MainWindow::toggleFavorite()
 void MainWindow::updateVisualControls()
 {
     const bool searching = ui_->queryId != 0;
-    const bool idle = !ui_->importing && !ui_->visualRunning && !ui_->closing;
-    const bool galleryReady = idle && !searching && !ui_->semanticBusy();
+    const bool idle = !ui_->taskRunning() && !ui_->duplicateOpen && !ui_->closing;
+    const bool galleryReady = ui_->canStartGalleryTask();
+    ui_->librarySwitch->setEnabled(canSwitchLibrary());
+    ui_->refreshSources->setEnabled(galleryReady && ui_->libraryWritable);
     ui_->findSimilar->setEnabled(galleryReady && ui_->model->record(ui_->gallery->currentIndex()));
+    ui_->generateFeatures->setEnabled(galleryReady && ui_->model->totalCount() > 0);
     ui_->visualRescan->setEnabled(galleryReady && ui_->model->totalCount() > 0);
+    ui_->findDuplicates->setEnabled(galleryReady);
     ui_->importFiles->setEnabled(galleryReady);
     ui_->importDirectory->setEnabled(galleryReady);
     ui_->recursive->setEnabled(galleryReady);
@@ -989,7 +1263,7 @@ void MainWindow::updateVisualControls()
     ui_->visualWeight->setEnabled(idle && ui_->visualMode->currentIndex() == 0);
     ui_->visualBar->setVisible(searching);
 #ifdef PICMIND_SEMANTIC_UI
-    const bool semanticReady = idle && !searching && !ui_->semanticRunning;
+    const bool semanticReady = idle && !searching;
     ui_->semanticQuery->setEnabled(semanticReady);
     ui_->semanticSearch->setEnabled(semanticReady);
     ui_->semanticChoose->setEnabled(idle && !searching);
@@ -998,9 +1272,127 @@ void MainWindow::updateVisualControls()
 #endif
 }
 
+void MainWindow::startFeatureGeneration()
+{
+    if (!ui_->canStartGalleryTask() || ui_->model->totalCount() == 0)
+        return;
+    ui_->generating = true;
+    ui_->featureCancel = std::make_shared<std::atomic_bool>(false);
+    ui_->featureStop->setEnabled(true);
+    ui_->featureStop->show();
+    ui_->importGuide->hide();
+    ui_->visualStatus->hide();
+    ui_->visualDetails->hide();
+    ui_->featureStatus->setText(QStringLiteral("正在准备视觉特征…"));
+    ui_->featureStatus->show();
+    statusBar()->clearMessage();
+    updateFavoriteButton();
+    ui_->featureWatcher->setFuture(QtConcurrent::run(&ui_->importPool,
+        [this, directory = ui_->dataDirectory, cancel = ui_->featureCancel
+#ifdef PICMIND_SEMANTIC_UI
+         , model = ui_->semanticModel
+#endif
+        ](QPromise<FeatureJobResult> &promise) {
+            FeatureJobResult job;
+            const auto stopped = [cancel] { return cancel->load(); };
+            const auto phaseProgress = [this, cancel](const QString &stage) {
+                return [this, cancel, stage, clock = QElapsedTimer{}](qint64 done, qint64 total) mutable {
+                    if (clock.isValid() && clock.elapsed() < 100 && done != total)
+                        return;
+                    clock.start();
+                    QMetaObject::invokeMethod(this, [this, cancel, stage, done, total] {
+                        if (ui_->featureCancel == cancel && !cancel->load())
+                            ui_->featureStatus->setText(QStringLiteral("正在生成%1特征 %2 / %3").arg(stage).arg(done).arg(total));
+                    }, Qt::QueuedConnection);
+                };
+            };
+            try {
+                if (!stopped()) {
+                    FeatureStore features(directory);
+                    const auto sources = features.activeSources();
+                    auto progress = phaseProgress(QStringLiteral("视觉"));
+                    qint64 processed = 0;
+                    const auto total = static_cast<qint64>(sources.size());
+                    progress(processed, total);
+                    for (const auto &source : sources) {
+                        if (stopped())
+                            break;
+                        const bool cached = features.load(source.id).has_value();
+                        QString error;
+                        if (features.ensure(source.id, error)) {
+                            ++(cached ? job.visual.reused : job.visual.added);
+                        } else {
+                            const QFileInfo original(source.path);
+                            if (original.isFile() && original.isReadable() && original.lastModified().isValid()
+                                && !features.isCurrent(source))
+                                ++job.visual.stale;
+                            else
+                                ++job.visual.failed;
+                        }
+                        progress(++processed, total);
+                    }
+                }
+#ifdef PICMIND_SEMANTIC_UI
+                if (!stopped() && model) {
+                    job.semanticStarted = true;
+                    Library library(directory, Library::OpenMode::ExistingReadWrite);
+                    const SemanticVectorStore store(library);
+                    const auto result = store.backfill(model->key, [model](const QString &path) {
+                        return encodeSemanticImage(*model, path);
+                    }, {stopped, phaseProgress(QStringLiteral("语义"))});
+                    job.semantic = {result.encoded, result.skipped, result.unsupported, result.stale, result.failed};
+                }
+#endif
+            } catch (const std::exception &error) {
+                job.error = QString::fromUtf8(error.what());
+            } catch (...) {
+                job.error = QStringLiteral("遇到未知错误。");
+            }
+            job.cancelled = stopped();
+            // Do not cancel the QFuture: cooperative stop still publishes the committed summary.
+            promise.addResult(std::move(job));
+        }));
+}
+
+void MainWindow::stopFeatureGeneration()
+{
+    if (!ui_->featureCancel)
+        return;
+    ui_->featureCancel->store(true);
+    ui_->featureStop->setEnabled(false);
+    ui_->featureStatus->setText(QStringLiteral("正在等待安全检查点，已写入的特征会保留…"));
+}
+
+void MainWindow::finishFeatureGeneration()
+{
+    const auto job = ui_->featureWatcher->result();
+    const bool cancelled = job.cancelled || ui_->featureCancel->load();
+    ui_->generating = false;
+    ui_->featureCancel.reset();
+    if (ui_->closing) {
+        close();
+        return;
+    }
+    ui_->featureStop->hide();
+    ui_->generateFeatures->setText(QStringLiteral("继续生成搜索特征"));
+    reloadLibrary();
+    QString summary = QStringLiteral("%1。视觉：%2。")
+        .arg(cancelled ? QStringLiteral("已停止，已写入的特征会保留，可继续生成")
+                       : job.error.isEmpty() ? QStringLiteral("特征生成结束") : QStringLiteral("特征生成中断"),
+             job.visual.text());
+    if (job.semanticStarted)
+        summary += QStringLiteral("语义：%1（跳过指不支持的图像格式）。").arg(job.semantic.text());
+    else if (!cancelled && job.error.isEmpty())
+        summary += QStringLiteral("未启用可用的语义模型，仅生成视觉特征。");
+    if (!job.error.isEmpty())
+        summary += job.error;
+    ui_->featureStatus->setText(summary);
+}
+
 void MainWindow::startVisualJob(bool force)
 {
-    if (ui_->importing || ui_->visualRunning || ui_->semanticBusy() || ui_->closing || (!force && !ui_->queryId))
+    if (ui_->closing || ui_->taskRunning() || ui_->duplicateOpen || ui_->semanticActive
+        || (force ? ui_->queryId != 0 : ui_->queryId == 0))
         return;
     const qint64 id = force ? 0 : ui_->queryId;
     QString queryPath;
@@ -1133,42 +1525,90 @@ void MainWindow::leaveVisualSearch()
 }
 
 #ifdef PICMIND_SEMANTIC_UI
-void MainWindow::updateSemanticModelStatus()
-{
-    const QDir directory(ui_->semanticDirectory);
-    const QString path = QDir::toNativeSeparators(ui_->semanticDirectory);
-    if (path.isEmpty()) {
-        ui_->semanticModelStatus->setText(QStringLiteral("尚未配置语义模型。请选择可信的本地 Chinese-CLIP 模型目录。"));
-    } else if (!QFileInfo(directory.filePath(QStringLiteral("text.fp32.onnx"))).isFile()
-               || !QFileInfo(directory.filePath(QStringLiteral("image.fp32.onnx"))).isFile()
-               || !QFileInfo(directory.filePath(QStringLiteral("vocab.txt"))).isFile()) {
-        ui_->semanticModelStatus->setText(QStringLiteral("模型目录缺少 text.fp32.onnx、image.fp32.onnx 或 vocab.txt：%1").arg(path));
-    } else {
-        ui_->semanticModelStatus->setText(QStringLiteral("已配置语义模型：%1").arg(path));
-    }
-}
-
 void MainWindow::chooseSemanticModel()
 {
-    const auto directory = QFileDialog::getExistingDirectory(this, QStringLiteral("选择可信的本地语义模型目录"),
-                                                              ui_->semanticDirectory);
-    if (directory.isEmpty() || ui_->closing)
+    if (ui_->closing || ui_->taskRunning() || ui_->duplicateOpen || ui_->queryId)
         return;
-    if (ui_->semanticActive)
-        reloadLibrary();
-    // A running job keeps its old model alive but no longer owns the results view.
-    ui_->semanticModel = std::make_shared<SemanticModel>();
-    ui_->semanticDirectory = directory;
-    ui_->semanticSettings.setValue(semanticDirectoryKey, directory);
-    updateSemanticModelStatus();
+    const auto directory = QFileDialog::getExistingDirectory(this, QStringLiteral("选择或重新加载可信的本地语义模型目录"),
+        ui_->semanticSettings.value(semanticDirectoryKey).toString());
+    if (!directory.isEmpty())
+        loadSemanticModel(directory);
+}
+
+void MainWindow::loadSemanticModel(const QString &directory)
+{
+    if (ui_->closing || ui_->taskRunning() || ui_->duplicateOpen || ui_->queryId)
+        return;
+    ui_->modelLoading = true;
+    ui_->pendingModelDirectory = directory;
+    ui_->semanticModelStatus->setText(QStringLiteral("正在验证语义模型（词表、图像和文本推理）：%1")
+                                          .arg(QDir::toNativeSeparators(directory)));
+    updateFavoriteButton();
+    ui_->modelWatcher->setFuture(QtConcurrent::run(&ui_->importPool, [directory] {
+        SemanticModelLoadResult result;
+        try {
+            const auto vocab = QDir(directory).filePath(QStringLiteral("vocab.txt"));
+            auto candidate = std::make_shared<SemanticModel>();
+            candidate->key = semanticModelKey(directory, vocab);
+            candidate->encoder = std::make_unique<semantic::SemanticEncoder>(semantic::SemanticEncoderConfig{
+                std::filesystem::path(directory.toStdU16String()), std::filesystem::path(vocab.toStdU16String())});
+            candidate->encoder->encodeText(QStringLiteral("图片").toStdString());
+            QTemporaryFile image(QDir::temp().filePath(QStringLiteral("picmind-model-probe-XXXXXX.png")));
+            QImage sample(32, 32, QImage::Format_RGB32);
+            sample.fill(Qt::blue);
+            if (!image.open() || !sample.save(&image, "PNG") || !image.flush())
+                throw std::runtime_error("Could not create model validation image");
+            image.close();
+            candidate->encoder->encodeImage(std::filesystem::path(image.fileName().toStdU16String()));
+            if (candidate->key != semanticModelKey(directory, vocab))
+                throw std::runtime_error("Model files changed during validation; select the directory again");
+            result.model = std::move(candidate);
+        } catch (const std::exception &error) {
+            result.error = QString::fromUtf8(error.what());
+        } catch (...) {
+            result.error = QStringLiteral("遇到未知错误。");
+        }
+        return result;
+    }));
+}
+
+void MainWindow::finishSemanticModelLoad()
+{
+    ui_->modelLoading = false;
+    if (ui_->closing) {
+        close();
+        return;
+    }
+    auto result = ui_->modelWatcher->future().takeResult();
+    const auto directory = std::exchange(ui_->pendingModelDirectory, {});
+    if (result.model) {
+        ++ui_->semanticGeneration;
+        ui_->semanticModel = std::move(result.model);
+        ui_->semanticDirectory = directory;
+        ui_->semanticSettings.setValue(semanticDirectoryKey, directory);
+        if (ui_->semanticActive)
+            reloadLibrary();
+        ui_->semanticStatus->hide();
+        ui_->semanticModelStatus->setText(QStringLiteral("语义模型已验证：%1").arg(QDir::toNativeSeparators(directory)));
+    } else {
+        const auto fallback = ui_->semanticModel
+            ? QStringLiteral("继续使用已验证模型：%1。 ").arg(QDir::toNativeSeparators(ui_->semanticDirectory))
+            : QStringLiteral("仅启用视觉功能。 ");
+        ui_->semanticModelStatus->setText(QStringLiteral("模型验证失败，请重新选择目录。%1%2：%3")
+            .arg(fallback, QDir::toNativeSeparators(directory), result.error));
+    }
+    updateFavoriteButton();
+    const auto initialImport = std::exchange(ui_->pendingInitialImport, {});
+    if (!initialImport.isEmpty())
+        startImport({initialImport});
 }
 
 void MainWindow::startSemanticSearch()
 {
-    if (ui_->importing || ui_->visualRunning || ui_->queryId || ui_->semanticRunning || ui_->closing)
+    if (ui_->closing || ui_->taskRunning() || ui_->duplicateOpen || ui_->queryId)
         return;
     const auto text = ui_->semanticQuery->text().trimmed();
-    if (text.isEmpty() || ui_->semanticDirectory.isEmpty()) {
+    if (text.isEmpty() || !ui_->semanticModel) {
         ui_->semanticStatus->setText(text.isEmpty() ? QStringLiteral("请输入要检索的图片描述。")
                                                    : QStringLiteral("请先选择可信的本地语义模型目录。"));
         ui_->semanticStatus->show();
@@ -1182,7 +1622,8 @@ void MainWindow::startSemanticSearch()
     ui_->semanticRunning = true;
     ui_->visualStatus->hide();
     ui_->visualDetails->hide();
-    ui_->semanticStatus->setText(QStringLiteral("正在准备语义模型并执行 Exact 检索…"));
+    ui_->featureStatus->hide();
+    ui_->semanticStatus->setText(QStringLiteral("正在执行 Exact 检索…"));
     ui_->semanticStatus->show();
     ui_->updatingGallery = true;
     ui_->model->setFavoritesOnly(false);
@@ -1190,45 +1631,47 @@ void MainWindow::startSemanticSearch()
     updateGallery(0);
 
     ui_->semanticWatcher->setFuture(QtConcurrent::run(&ui_->importPool,
-        [directory = ui_->dataDirectory, modelDir = ui_->semanticDirectory, model = ui_->semanticModel, text] {
+        [directory = ui_->dataDirectory, model = ui_->semanticModel, text, generation = ++ui_->semanticGeneration] {
             SemanticJobResult result;
+            result.generation = generation;
+            result.modelKey = model->key;
+            SemanticFileCheckStats checks;
             try {
                 Library library(directory, Library::OpenMode::ExistingReadOnly);
                 const SemanticVectorStore store(library);
-                if (!model->encoder) {
-                    const auto vocab = QDir(modelDir).filePath(QStringLiteral("vocab.txt"));
-                    model->key = semanticModelKey(modelDir, vocab);
-                    model->encoder = std::make_unique<semantic::SemanticEncoder>(semantic::SemanticEncoderConfig{
-                        std::filesystem::path(modelDir.toStdU16String()), std::filesystem::path(vocab.toStdU16String())});
-                }
-                const auto hits = searchSemantic(store, model->key, model->encoder->encodeText(text.toStdString()), 20);
-                if (hits.empty()) {
-                    result.status = QStringLiteral("图库中没有与当前模型匹配的有效向量。请先用 picmind_semantic_backfill 回填图库。");
-                    return result;
-                }
-                QString error;
-                const auto images = library.images(error);
-                if (!error.isEmpty()) {
-                    result.status = QStringLiteral("无法读取图库：%1").arg(error);
-                    return result;
-                }
-                std::unordered_map<qint64, const ImageRecord *> records;
-                for (const auto &image : images)
-                    records.emplace(image.id, &image);
-                for (const auto &hit : hits) {
-                    const auto found = records.find(hit.imageId);
-                    if (found != records.end()) {
-                        result.records.append(*found->second);
-                        result.scores.append(hit.score);
+                result.hits = searchSemantic(store, model->key, model->encoder->encodeText(text.toStdString()), 20, checks);
+                const auto covered = checks.checked - checks.unreadable - checks.changed;
+                if (!covered) {
+                    result.status = QStringLiteral("当前模型尚无有效向量。请返回图库后选择“生成搜索特征”。");
+                } else {
+                    QString error;
+                    const auto images = library.images(error);
+                    if (!error.isEmpty())
+                        throw std::runtime_error(error.toUtf8().constData());
+                    std::unordered_map<qint64, const ImageRecord *> records;
+                    for (const auto &image : images)
+                        records.emplace(image.id, &image);
+                    for (const auto &hit : result.hits) {
+                        const auto found = records.find(hit.imageId);
+                        if (found != records.end() && found->second->originalPath == hit.path) {
+                            result.records.append(*found->second);
+                            result.scores.append(hit.score);
+                        }
                     }
+                    result.status = QStringLiteral("Exact 检索完成：显示 %1 张（最多 20 张，按余弦分数排序）。")
+                                        .arg(result.records.size());
+                    if (covered < images.size())
+                        result.status += QStringLiteral("部分图片可搜（%1 / %2 张有通过原图检查的有效向量）。可返回图库继续生成。")
+                                             .arg(covered).arg(images.size());
                 }
-                result.status = QStringLiteral("Exact 检索完成：显示 %1 张（最多 20 张，按余弦分数排序）。")
-                                    .arg(result.records.size());
             } catch (const std::exception &error) {
                 result.status = QStringLiteral("语义检索失败：%1").arg(QString::fromUtf8(error.what()));
             } catch (...) {
                 result.status = QStringLiteral("语义检索遇到未知错误。");
             }
+            result.status += QStringLiteral(" 原图检查：%1 项，%2 ms（不可读 %3，已变更 %4）。")
+                .arg(checks.checked).arg(std::chrono::duration<double, std::milli>(checks.elapsed).count(), 0, 'f', 2)
+                .arg(checks.unreadable).arg(checks.changed);
             return result;
         }));
 }
@@ -1240,35 +1683,107 @@ void MainWindow::finishSemanticSearch()
         close();
         return;
     }
-    // A new job cannot start until this callback; leaving the view invalidates this result.
     if (!ui_->semanticActive) {
         updateFavoriteButton();
         return;
     }
-    auto result = ui_->semanticWatcher->result();
+    auto result = ui_->semanticWatcher->future().takeResult();
+    bool current = result.generation == ui_->semanticGeneration && ui_->semanticModel
+        && result.modelKey == ui_->semanticModel->key
+        && static_cast<std::size_t>(result.records.size()) == result.hits.size();
+    if (current && !result.hits.empty()) {
+        try {
+            const SemanticVectorStore store(*ui_->library);
+            current = revalidateSemanticHits(store, ui_->semanticModel->key, result.hits);
+        } catch (...) {
+            current = false;
+        }
+    }
     ui_->updatingGallery = true;
-    ui_->model->replaceRecords(std::move(result.records), std::move(result.scores));
-    ui_->semanticStatus->setText(result.status);
+    if (current) {
+        ui_->model->replaceRecords(std::move(result.records), std::move(result.scores));
+        ui_->semanticStatus->setText(result.status);
+    } else {
+        ui_->model->replaceRecords({});
+        ui_->semanticStatus->setText(QStringLiteral("检索结果已过期或无法复核，请重试。"));
+    }
     updateGallery(0);
 }
 #endif
 
+void MainWindow::offerInitialImport()
+{
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("initialImportDialog"));
+    dialog.setWindowTitle(QStringLiteral("导入原图（可跳过）"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *intro = new QLabel(QStringLiteral("图库已创建。请选择要登记的原图目录，或稍后从图库中导入。\n"
+                                            "PicMind 只引用原图，不会复制、移动或删除原图。"), &dialog);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+    auto *recursive = new QCheckBox(QStringLiteral("包含子目录"), &dialog);
+    layout->addWidget(recursive);
+    auto *choose = new QPushButton(QStringLiteral("选择原图目录并导入…"), &dialog);
+    layout->addWidget(choose);
+    auto *skip = new QPushButton(QStringLiteral("稍后导入"), &dialog);
+    layout->addWidget(skip);
+    QString path;
+    connect(choose, &QPushButton::clicked, &dialog, [&] {
+        path = QFileDialog::getExistingDirectory(&dialog, QStringLiteral("选择原图目录"));
+        if (!path.isEmpty())
+            dialog.accept();
+    });
+    connect(skip, &QPushButton::clicked, &dialog, &QDialog::reject);
+    if (dialog.exec() == QDialog::Accepted) {
+        ui_->recursive->setChecked(recursive->isChecked());
+#ifdef PICMIND_SEMANTIC_UI
+        if (ui_->modelLoading) {
+            ui_->pendingInitialImport = path;
+            statusBar()->showMessage(QStringLiteral("模型验证结束后将开始导入…"));
+            return;
+        }
+#endif
+        startImport({path});
+    }
+}
+
 void MainWindow::startImport(const QStringList &paths)
 {
-    if (paths.isEmpty() || ui_->importing || ui_->visualRunning || ui_->queryId || ui_->semanticBusy() || ui_->closing)
+    if (paths.isEmpty() || !ui_->canStartGalleryTask())
         return;
     const bool recursive = ui_->recursive->isChecked();
     ui_->importing = true;
-    ui_->importFiles->setEnabled(false);
-    ui_->importDirectory->setEnabled(false);
-    ui_->recursive->setEnabled(false);
+    ui_->importCancel = std::make_shared<std::atomic_bool>(false);
+    ui_->importStop->setEnabled(true);
+    ui_->importStop->show();
     ui_->importDetails->hide();
+    ui_->importGuide->hide();
     updateFavoriteButton();
-    statusBar()->showMessage(QStringLiteral("正在导入，请稍候…"));
+    statusBar()->showMessage(QStringLiteral("正在扫描原图目录…"));
     ui_->importWatcher->setFuture(QtConcurrent::run(&ui_->importPool,
-        [directory = ui_->dataDirectory, paths, recursive] {
+        [this, directory = ui_->dataDirectory, paths, recursive, cancel = ui_->importCancel] {
+            QElapsedTimer lastUpdate;
+            ImportStage lastStage = ImportStage::Scanning;
+            const ImportControl control{
+                [cancel] { return cancel->load(); },
+                [this, cancel, &lastUpdate, &lastStage](const ImportProgress &progress) {
+                    if (progress.stage == lastStage && lastUpdate.isValid() && lastUpdate.elapsed() < 100)
+                        return;
+                    lastStage = progress.stage;
+                    lastUpdate.start();
+                    QMetaObject::invokeMethod(this, [this, cancel, progress] {
+                        if (ui_->importCancel != cancel || cancel->load())
+                            return;
+                        statusBar()->showMessage(progress.stage == ImportStage::Scanning
+                            ? QStringLiteral("正在扫描原图目录：已检查 %1 项…").arg(progress.processed)
+                            : QStringLiteral("正在导入 %1 / %2：新增 %3，更新 %4，重复 %5，失败 %6")
+                                  .arg(progress.processed).arg(progress.total).arg(progress.added)
+                                  .arg(progress.updated).arg(progress.duplicates).arg(progress.failed));
+                    }, Qt::QueuedConnection);
+                },
+                Library::OpenMode::ExistingReadWrite};
             try {
-                return importImages(directory, paths, recursive);
+                return importImages(directory, paths, recursive, control);
             } catch (const std::exception &error) {
                 ImportResult result;
                 result.error = QString::fromUtf8(error.what());
@@ -1281,32 +1796,197 @@ void MainWindow::startImport(const QStringList &paths)
         }));
 }
 
+void MainWindow::stopImport()
+{
+    if (!ui_->importCancel)
+        return;
+    ui_->importCancel->store(true);
+    ui_->importStop->setEnabled(false);
+    statusBar()->showMessage(QStringLiteral("正在停止导入，已写入的记录将保留…"));
+}
+
 void MainWindow::finishImport()
 {
     ui_->lastImport = ui_->importWatcher->result();
     ui_->importing = false;
-    ui_->importFiles->setEnabled(true);
-    ui_->importDirectory->setEnabled(true);
-    ui_->recursive->setEnabled(true);
+    ui_->importCancel.reset();
+    if (ui_->closing) {
+        close();
+        return;
+    }
+    ui_->importStop->hide();
     reloadLibrary();
 
     const auto &result = ui_->lastImport;
-    ui_->importSummary = QStringLiteral("导入结束：新增 %1 张，更新 %2 张，重复 %3 张，失败 %4 张")
-                             .arg(result.added).arg(result.updated).arg(result.duplicates).arg(result.failed);
+    ui_->importSummary = QStringLiteral("%1：新增 %2 张，更新 %3 张，重复 %4 张，失败 %5 项。已写入 %6 条图片记录。")
+                             .arg(result.cancelled ? QStringLiteral("导入已停止") : QStringLiteral("导入结束"))
+                             .arg(result.added).arg(result.updated).arg(result.duplicates).arg(result.failed)
+                             .arg(result.committed);
+    if (result.cancelled)
+        ui_->importSummary += QStringLiteral("可重新扫描原图目录，已写入的记录会保留。");
     if (!result.error.isEmpty())
-        ui_->importSummary += QStringLiteral("。导入中断：%1").arg(result.error);
+        ui_->importSummary += QStringLiteral("导入中断：%1").arg(result.error);
     ui_->importDetails->show();
+    if (ui_->model->totalCount() > 0 && ui_->libraryError.isEmpty()) {
+        ui_->importGuide->setText(QStringLiteral("可立即浏览图片。下一步：生成搜索特征。视觉特征会在“查找相似图片”时按需生成；导入不会自动回填语义特征。"));
+        ui_->importGuide->show();
+    }
     QString status = ui_->importSummary;
     if (!ui_->libraryError.isEmpty())
-        status += QStringLiteral("。") + ui_->libraryError;
+        status += QStringLiteral(" ") + ui_->libraryError;
     statusBar()->showMessage(status);
+}
+
+void MainWindow::startMaintenance(QList<MissingImageCandidate> candidates, qint64 imageId)
+{
+    if (!ui_->canStartGalleryTask() || !ui_->libraryWritable)
+        return;
+    const auto kind = imageId ? MaintenanceKind::RemoveSelected
+                    : candidates.isEmpty() ? MaintenanceKind::Refresh : MaintenanceKind::RemoveMissing;
+    ui_->maintenanceKind = kind;
+    ui_->maintenanceCancel = std::make_shared<std::atomic_bool>(false);
+    ui_->maintenanceStop->setEnabled(true);
+    ui_->maintenanceStop->setVisible(kind != MaintenanceKind::RemoveSelected);
+    statusBar()->showMessage(kind == MaintenanceKind::Refresh ? QStringLiteral("正在刷新原图目录…")
+        : kind == MaintenanceKind::RemoveMissing ? QStringLiteral("正在重新核对 %1 条缺失记录…").arg(candidates.size())
+        : QStringLiteral("正在从图库移出图片…"));
+    updateFavoriteButton();
+    ui_->maintenanceWatcher->setFuture(QtConcurrent::run(&ui_->importPool,
+        [this, directory = ui_->dataDirectory, kind, imageId, candidates = std::move(candidates),
+         cancel = ui_->maintenanceCancel] {
+            MaintenanceResult result;
+            auto &error = kind == MaintenanceKind::Refresh ? result.refresh.import.error : result.removal.error;
+            try {
+                const ImportControl control{
+                    [cancel] { return cancel->load(); },
+                    [this, cancel, kind, clock = QElapsedTimer{}, stage = ImportStage::Scanning]
+                    (const ImportProgress &progress) mutable {
+                        if (progress.stage == stage && clock.isValid() && clock.elapsed() < 100)
+                            return;
+                        stage = progress.stage;
+                        clock.start();
+                        QMetaObject::invokeMethod(this, [this, cancel, kind, progress] {
+                            if (ui_->maintenanceCancel != cancel || cancel->load())
+                                return;
+                            statusBar()->showMessage(kind == MaintenanceKind::RemoveMissing
+                                ? QStringLiteral("正在复查原图目录：已检查 %1 项…").arg(progress.processed)
+                                : progress.stage == ImportStage::Scanning
+                                    ? QStringLiteral("正在刷新原图目录：已检查 %1 项…").arg(progress.processed)
+                                    : QStringLiteral("正在更新图库 %1 / %2：新增 %3，更新 %4，失败 %5")
+                                        .arg(progress.processed).arg(progress.total).arg(progress.added)
+                                        .arg(progress.updated).arg(progress.failed));
+                        }, Qt::QueuedConnection);
+                    }, Library::OpenMode::ExistingReadWrite};
+                if (kind == MaintenanceKind::Refresh) {
+                    result.refresh = refreshSourceFolders(directory, control);
+                } else if (kind == MaintenanceKind::RemoveMissing) {
+                    result.removal = removeMissingImages(directory, candidates, control);
+                } else {
+                    Library library(directory, Library::OpenMode::ExistingReadWrite);
+                    if (!cancel->load())
+                        result.removal.removed = library.removeImage(imageId, error) ? 1 : 0;
+                }
+            } catch (const std::exception &failure) {
+                error = QString::fromUtf8(failure.what());
+            } catch (...) {
+                error = QStringLiteral("图库维护遇到未知错误。");
+            }
+            return result;
+        }));
+}
+
+void MainWindow::stopMaintenance()
+{
+    if (!ui_->maintenanceCancel)
+        return;
+    ui_->maintenanceCancel->store(true);
+    ui_->maintenanceStop->setEnabled(false);
+    statusBar()->showMessage(QStringLiteral("正在等待图库维护安全结束…"));
+}
+
+void MainWindow::finishMaintenance()
+{
+    auto result = ui_->maintenanceWatcher->future().takeResult();
+    const bool stopped = ui_->maintenanceCancel->load();
+    ui_->maintenanceCancel.reset();
+    if (ui_->closing) {
+        close();
+        return;
+    }
+    ui_->maintenanceStop->hide();
+    if (ui_->maintenanceKind != MaintenanceKind::Refresh) {
+        reloadLibrary();
+        const auto &removal = result.removal;
+        const QString status = !removal.error.isEmpty() ? QStringLiteral("移出未完成：%1").arg(removal.error)
+            : removal.cancelled ? QStringLiteral("已停止移出，缺失记录已保留。")
+            : ui_->maintenanceKind == MaintenanceKind::RemoveSelected ? QStringLiteral("已从图库移出，原图未改动。")
+            : QStringLiteral("已移出 %1 条缺失记录，保留 %2 条未通过复查的记录。")
+                .arg(removal.removed).arg(removal.skipped);
+        statusBar()->showMessage(ui_->maintenanceKind == MaintenanceKind::RemoveMissing
+            ? ui_->refreshSummary + status : status);
+        return;
+    }
+
+    const auto &import = result.refresh.import;
+    const bool cancelled = stopped || import.cancelled;
+    ui_->refreshSummary = QStringLiteral("%1：新增 %2，更新 %3，重复 %4，失败 %5。")
+        .arg(cancelled ? QStringLiteral("刷新已停止") : import.error.isEmpty()
+            ? QStringLiteral("刷新结束") : QStringLiteral("刷新中断"))
+        .arg(import.added).arg(import.updated).arg(import.duplicates).arg(import.failed);
+    if (!import.error.isEmpty())
+        ui_->refreshSummary += import.error;
+    if (cancelled || !import.error.isEmpty() || result.refresh.missing.isEmpty()) {
+        reloadLibrary();
+        statusBar()->showMessage(ui_->refreshSummary);
+        return;
+    }
+
+    auto *box = new QMessageBox(QMessageBox::Question, QStringLiteral("处理缺失原图"),
+        QStringLiteral("在已完成扫描的目录中发现 %1 条缺失原图记录。是否从图库移出这些记录？\n"
+                       "仅移出图库记录，不删除或移动原图。选择保留将不更改这些记录。")
+            .arg(result.refresh.missing.size()), QMessageBox::NoButton, this);
+    box->setObjectName(QStringLiteral("missingImagesDialog"));
+    auto *remove = box->addButton(QStringLiteral("从图库移出"), QMessageBox::AcceptRole);
+    auto *keep = box->addButton(QStringLiteral("保留记录"), QMessageBox::RejectRole);
+    box->setDefaultButton(keep);
+    box->setEscapeButton(keep);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    ui_->missingConfirmation = box;
+    connect(box, &QMessageBox::finished, this,
+        [this, box, remove, candidates = std::move(result.refresh.missing)](int) mutable {
+            ui_->missingConfirmation = nullptr;
+            if (ui_->closing)
+                return;
+            if (box->clickedButton() == remove) {
+                startMaintenance(std::move(candidates));
+            } else {
+                updateFavoriteButton();
+                statusBar()->showMessage(ui_->refreshSummary + QStringLiteral("已保留缺失记录。"));
+            }
+        });
+    reloadLibrary();
+    statusBar()->showMessage(ui_->refreshSummary);
+    box->open();
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if (ui_->importing) {
+    if (ui_->missingConfirmation) {
+        ui_->closing = true;
+        ui_->missingConfirmation->reject();
+    }
+    if (ui_->maintenanceCancel) {
+        ui_->closing = true;
+        stopMaintenance();
+        updateVisualControls();
         event->ignore();
-        statusBar()->showMessage(QStringLiteral("正在导入，请等待导入结束后再关闭窗口。"));
+        return;
+    }
+    if (ui_->importing) {
+        ui_->closing = true;
+        stopImport();
+        updateVisualControls();
+        event->ignore();
         return;
     }
     if (ui_->visualRunning) {
@@ -1317,10 +1997,19 @@ void MainWindow::closeEvent(QCloseEvent *event)
         event->ignore();
         return;
     }
-    if (ui_->semanticRunning) {
+    if (ui_->generating) {
         ui_->closing = true;
+        stopFeatureGeneration();
         updateVisualControls();
-        statusBar()->showMessage(QStringLiteral("正在等待语义检索结束…"));
+        event->ignore();
+        return;
+    }
+    if (ui_->semanticRunning || ui_->modelLoading || ui_->duplicateRunning) {
+        ui_->closing = true;
+        if (ui_->duplicateRunning)
+            ui_->duplicateCancel->store(true);
+        updateVisualControls();
+        statusBar()->showMessage(QStringLiteral("正在等待当前任务安全结束…"));
         event->ignore();
         return;
     }
@@ -1329,7 +2018,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (!ui_->importing && !ui_->visualRunning && !ui_->queryId && !ui_->semanticBusy() && !ui_->closing && event->possibleActions().testFlag(Qt::CopyAction)
+    if (ui_->canStartGalleryTask() && event->possibleActions().testFlag(Qt::CopyAction)
         && !localDropPaths(event->mimeData()).isEmpty()) {
         event->setDropAction(Qt::CopyAction);
         event->accept();
@@ -1340,7 +2029,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 
 void MainWindow::dragMoveEvent(QDragMoveEvent *event)
 {
-    if (!ui_->importing && !ui_->visualRunning && !ui_->queryId && !ui_->semanticBusy() && !ui_->closing && event->possibleActions().testFlag(Qt::CopyAction)) {
+    if (ui_->canStartGalleryTask() && event->possibleActions().testFlag(Qt::CopyAction)) {
         event->setDropAction(Qt::CopyAction);
         event->accept();
     } else {
@@ -1350,7 +2039,7 @@ void MainWindow::dragMoveEvent(QDragMoveEvent *event)
 
 void MainWindow::dropEvent(QDropEvent *event)
 {
-    if (!ui_->importing && !ui_->visualRunning && !ui_->queryId && !ui_->semanticBusy() && !ui_->closing && event->possibleActions().testFlag(Qt::CopyAction)) {
+    if (ui_->canStartGalleryTask() && event->possibleActions().testFlag(Qt::CopyAction)) {
         const QStringList paths = localDropPaths(event->mimeData());
         if (!paths.isEmpty()) {
             event->setDropAction(Qt::CopyAction);

@@ -1,7 +1,5 @@
 #include "semantic_search.h"
 
-#include "db/semantic_vector_store.h"
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -37,7 +35,8 @@ SemanticTopK::SemanticTopK(const semantic::SemanticVector &query, std::size_t to
 }
 
 void SemanticTopK::add(qint64 imageId, const QString &path, const QString &name,
-                       const semantic::SemanticVector &vector)
+                       const semantic::SemanticVector &vector, qint64 contentRevision,
+                       const QString &modelKey)
 {
     double dot = 0.0;
     double squaredNorm = 0.0;
@@ -46,7 +45,8 @@ void SemanticTopK::add(qint64 imageId, const QString &path, const QString &name,
         dot += query_[i] * component;
         squaredNorm += component * component;
     }
-    const SemanticSearchHit hit{imageId, path, name, dot / (queryNorm_ * std::sqrt(squaredNorm))};
+    const SemanticSearchHit hit{imageId, path, name, dot / (queryNorm_ * std::sqrt(squaredNorm)),
+                                contentRevision, modelKey};
     // Keep the worst retained hit at the front for constant-time rejection.
     if (hits_.size() < topK_) {
         hits_.push_back(hit);
@@ -74,6 +74,28 @@ std::vector<SemanticSearchHit> searchSemantic(const SemanticVectorStore &store, 
         hits.add(imageId, path, name, vector);
     });
     return std::move(hits).finish();
+}
+
+std::vector<SemanticSearchHit> searchSemantic(const SemanticVectorStore &store, const QString &modelKey,
+                                               const semantic::SemanticVector &query, std::size_t topK,
+                                               SemanticFileCheckStats &fileChecks)
+{
+    SemanticTopK hits(query, topK);
+    store.forEachCurrentFile(modelKey, fileChecks,
+                             [&](qint64 imageId, const QString &path, const QString &name, qint64 revision,
+                                 const semantic::SemanticVector &vector) {
+        hits.add(imageId, path, name, vector, revision, modelKey);
+    });
+    return std::move(hits).finish();
+}
+
+bool revalidateSemanticHits(const SemanticVectorStore &store, const QString &modelKey,
+                            const std::vector<SemanticSearchHit> &hits)
+{
+    return std::all_of(hits.cbegin(), hits.cend(), [&](const SemanticSearchHit &hit) {
+        return hit.contentRevision > 0 && hit.modelKey == modelKey &&
+            store.isCurrentFile(hit.imageId, modelKey, hit.contentRevision, hit.path);
+    });
 }
 
 } // namespace picmind

@@ -452,6 +452,80 @@ void testLateWriteAndResume()
     checkVector(store, secondId, modelA, sampleVector());
 }
 
+void testModelKeyReload()
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), QStringLiteral("Could not create model fingerprint fixture"));
+    const QDir directory(temporary.path());
+    const auto text = directory.filePath(QStringLiteral("text.fp32.onnx"));
+    const auto image = directory.filePath(QStringLiteral("image.fp32.onnx"));
+    const auto vocab = directory.filePath(QStringLiteral("vocab.txt"));
+    const auto write = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        require(file.open(QIODevice::WriteOnly | QIODevice::Truncate) && file.write(bytes) == bytes.size(),
+                QStringLiteral("Could not write fingerprint fixture: %1").arg(path));
+    };
+    for (const auto &path : {text, image, vocab})
+        write(path, QByteArrayLiteral("version-a"));
+    const auto first = picmind::semanticModelKey(temporary.path(), vocab);
+    for (const auto &path : {text, image, vocab}) {
+        write(path, QByteArrayLiteral("version-b"));
+        require(picmind::semanticModelKey(temporary.path(), vocab) != first,
+                QStringLiteral("Replacing a resource at the same path must change its identity"));
+        write(path, QByteArrayLiteral("version-a"));
+        require(picmind::semanticModelKey(temporary.path(), vocab) == first,
+                QStringLiteral("Restoring resource bytes must restore the original identity"));
+    }
+}
+
+void testCooperativeStopAndProgress()
+{
+    Fixture fixture;
+    const auto first = fixture.path(QStringLiteral("first.bmp"));
+    const auto unsupported = fixture.path(QStringLiteral("unsupported.bmp"));
+    const auto last = fixture.path(QStringLiteral("last.bmp"));
+    for (const auto &path : {first, unsupported, last}) {
+        writeSource(path);
+        checkImport(fixture.directory, path);
+    }
+    QList<qint64> positions;
+    const auto progress = [&](qint64 processed, qint64 total) {
+        require(total == 3, QStringLiteral("Progress total must count active images"));
+        positions.append(processed);
+    };
+    bool stop = false;
+    const auto stopped = [&] { return stop; };
+    {
+        Library library(fixture.directory);
+        const SemanticVectorStore store(library);
+        const auto result = store.backfill(modelA, [&](const QString &path) -> std::optional<SemanticVector> {
+            if (path == unsupported)
+                return std::nullopt;
+            if (path == last)
+                stop = true;
+            return sampleVector();
+        }, {stopped, progress});
+        require(result.cancelled && result.encoded == 1 && result.unsupported == 1 && result.failed == 0
+                    && positions == QList<qint64>{0, 1, 2},
+                QStringLiteral("Stop must retain completed writes but not commit in-flight inference"));
+        const auto beforeStart = store.backfill(modelA, unexpectedEncode, {stopped, progress});
+        require(beforeStart.cancelled && beforeStart.failed == 0 && positions.size() == 3,
+                QStringLiteral("An initially stopped backfill must not process or publish progress"));
+    }
+    positions.clear();
+    stop = false;
+    Library library(fixture.directory);
+    const SemanticVectorStore store(library);
+    QStringList calls;
+    const auto result = store.backfill(modelA, [&](const QString &path) -> std::optional<SemanticVector> {
+        calls.append(path);
+        return path == unsupported ? std::nullopt : std::optional<SemanticVector>{sampleVector()};
+    }, {stopped, progress});
+    require(!result.cancelled && result.encoded == 1 && result.skipped == 1 && result.unsupported == 1
+                && calls == QStringList{unsupported, last} && positions == QList<qint64>{0, 1, 2, 3},
+            QStringLiteral("Reopened backfill must reuse committed vectors, distinguish unsupported, and finish progress"));
+}
+
 void testDatabaseFailureAndResume()
 {
     Fixture fixture;
@@ -540,6 +614,8 @@ int main(int argc, char *argv[])
         testCorruptionAndBadImage();
         testInvalidation();
         testLateWriteAndResume();
+        testModelKeyReload();
+        testCooperativeStopAndProgress();
         testDatabaseFailureAndResume();
 #ifdef PICMIND_TEST_REAL_SEMANTIC
         testRealEncoder(args.at(1), args.at(2), args.at(3));

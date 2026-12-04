@@ -15,10 +15,12 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileDialog>
 #include <QImage>
 #include <QLabel>
 #include <QListView>
 #ifdef PICMIND_SEMANTIC_UI
+#include <QFutureWatcher>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QProcess>
@@ -26,15 +28,19 @@
 
 #include <cmath>
 #endif
+#include <QAction>
 #include <QListWidget>
+#include <QMessageBox>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QStatusBar>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QUrl>
 
 #include <exception>
@@ -444,9 +450,157 @@ void runDuplicateUiTest()
             QStringLiteral("Returning from a scan must leave the gallery unchanged"));
 }
 
+void runMaintenanceUiTest()
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), QStringLiteral("Could not create maintenance fixture"));
+    const QDir root(temporary.path());
+    require(root.mkdir(QStringLiteral("sources")), QStringLiteral("Could not create source folder"));
+    const auto data = root.filePath(QStringLiteral("library"));
+    const auto sources = root.filePath(QStringLiteral("sources"));
+    const auto missing = QDir(sources).filePath(QStringLiteral("missing.png"));
+    const auto added = QDir(sources).filePath(QStringLiteral("new.png"));
+    savePng(missing, Qt::red);
+    require(picmind::importImages(data, {sources}, false).added == 1, QStringLiteral("Could not register source folder"));
+    require(QFile::remove(missing), QStringLiteral("Could not simulate a missing original"));
+    savePng(added, Qt::blue);
+
+    picmind::MainWindow window(data);
+    window.show();
+    auto *view = namedWidget<QListView>(window, QStringLiteral("galleryView"));
+    auto *refresh = window.findChild<QAction *>(QStringLiteral("refreshSourcesAction"));
+    require(refresh && refresh->isEnabled(), QStringLiteral("Missing refresh action"));
+    auto *remove = namedWidget<QPushButton>(window, QStringLiteral("removeImageButton"));
+    auto *stop = namedWidget<QPushButton>(window, QStringLiteral("maintenanceStopButton"));
+    auto *status = namedWidget<QStatusBar>(window, QStringLiteral("galleryStatusBar"));
+    const auto confirmation = [&] {
+        QMessageBox *box = nullptr;
+        waitUntil([&] {
+            box = window.findChild<QMessageBox *>(QStringLiteral("missingImagesDialog"));
+            return box && box->isVisible();
+        }, QStringLiteral("Completed refresh did not prompt for missing originals"));
+        return box;
+    };
+    const auto answer = [](QMessageBox *box, QMessageBox::ButtonRole role) {
+        for (auto *button : box->buttons()) {
+            if (box->buttonRole(button) == role) {
+                button->click();
+                return;
+            }
+        }
+        require(false, QStringLiteral("Missing confirmation choice"));
+    };
+
+    refresh->trigger();
+    require(stop->isVisible() && stop->isEnabled() && !refresh->isEnabled() && !remove->isEnabled()
+            && !window.canSwitchLibrary(), QStringLiteral("Refresh must block conflicting actions"));
+    stop->click();
+    waitUntil([&] { return refresh->isEnabled(); }, QStringLiteral("Cancelled refresh did not finish"));
+    require(status->currentMessage().contains(QStringLiteral("刷新已停止")), status->currentMessage());
+
+    refresh->trigger();
+    auto *box = confirmation();
+    require(view->model()->rowCount() == 2 && !window.canSwitchLibrary(),
+            QStringLiteral("New import and old record must both remain pending confirmation"));
+    answer(box, QMessageBox::RejectRole);
+    require(view->model()->rowCount() == 2 && status->currentMessage().contains(QStringLiteral("已保留缺失记录")),
+            QStringLiteral("Declining removal discarded an old record"));
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    refresh->trigger();
+    answer(confirmation(), QMessageBox::AcceptRole);
+    require(!refresh->isEnabled() && stop->isVisible(), QStringLiteral("Confirmed removal did not start a worker"));
+    waitUntil([&] { return refresh->isEnabled(); }, QStringLiteral("Confirmed removal did not finish"));
+    require(view->model()->rowCount() == 1 && view->model()->index(0, 0).data().toString() == QStringLiteral("new.png"),
+            QStringLiteral("Confirmed removal did not preserve the existing original's record"));
+
+    auto *similar = namedWidget<QPushButton>(window, QStringLiteral("findSimilarButton"));
+    similar->click();
+    require(!remove->isVisible() && !refresh->isEnabled(), QStringLiteral("Maintenance is available in visual results"));
+    namedWidget<QPushButton>(window, QStringLiteral("visualBackButton"))->click();
+    waitUntil([&] { return remove->isEnabled(); }, QStringLiteral("Returning to gallery did not restore removal"));
+    remove->click();
+    waitUntil([&] { return refresh->isEnabled(); }, QStringLiteral("Selected-image removal did not finish"));
+    require(view->model()->rowCount() == 0 && QFileInfo::exists(added),
+            QStringLiteral("Selected-image removal did not retain the original on disk"));
+
+    refresh->trigger();
+    require(!window.close(), QStringLiteral("Closing must wait for the maintenance worker"));
+    waitUntil([&] { return !window.isVisible(); }, QStringLiteral("Window did not close after maintenance"));
+}
+
+void runFeatureGenerationUiTest()
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), QStringLiteral("Could not create feature generation fixture"));
+    const QDir root(temporary.path());
+    const auto data = root.filePath(QStringLiteral("library"));
+    const auto first = root.filePath(QStringLiteral("first.png"));
+    const auto second = root.filePath(QStringLiteral("second.bmp"));
+    savePng(first, Qt::red);
+    saveVisualFixture(second, Qt::blue);
+    require(picmind::importImages(data, {first, second}, false).added == 2, QStringLiteral("Could not import fixtures"));
+    const picmind::FeatureStore store(data);
+    const auto sources = store.activeSources();
+    require(sources.size() == 2 && !store.load(sources[0].id) && !store.load(sources[1].id),
+            QStringLiteral("Feature generation fixtures should start without caches"));
+    {
+        picmind::MainWindow window(data);
+        window.show();
+        auto *generate = namedWidget<QPushButton>(window, QStringLiteral("generateFeaturesButton"));
+        auto *stop = namedWidget<QPushButton>(window, QStringLiteral("featureStopButton"));
+        auto *status = namedWidget<QLabel>(window, QStringLiteral("featureGenerationStatus"));
+        auto *favorite = namedWidget<QPushButton>(window, QStringLiteral("favoriteButton"));
+        auto *navigation = namedWidget<QListWidget>(window, QStringLiteral("navigationList"));
+        auto *view = namedWidget<QListView>(window, QStringLiteral("galleryView"));
+        generate->click();
+        require(stop->isEnabled() && stop->isVisible() && !generate->isEnabled()
+                    && !window.canSwitchLibrary() && !favorite->isEnabled() && navigation->isEnabled()
+                    && view->model()->rowCount() == 2,
+                QStringLiteral("Generating must retain browsing but block competing tasks and writes"));
+        view->setCurrentIndex(view->model()->index(1, 0));
+        require(!favorite->isEnabled(), QStringLiteral("Browsing re-enabled a favorite write during generation"));
+        stop->click();
+        require(!stop->isEnabled() && !generate->isEnabled() && status->text().contains(QStringLiteral("安全检查点")),
+                QStringLiteral("Stop did not wait for the worker's finish callback"));
+        waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Stopped generation did not become idle"));
+        require(status->text().contains(QStringLiteral("已停止")) && favorite->isEnabled(), status->text());
+        generate->click();
+        require(!window.close(), QStringLiteral("Close must wait for active generation"));
+        waitUntil([&] { return !window.isVisible(); }, QStringLiteral("Window did not close after safe stop"));
+    }
+    picmind::MainWindow reopened(data, picmind::Library::OpenMode::ExistingReadWrite);
+    reopened.show();
+    auto *generate = namedWidget<QPushButton>(reopened, QStringLiteral("generateFeaturesButton"));
+    auto *status = namedWidget<QLabel>(reopened, QStringLiteral("featureGenerationStatus"));
+    require(generate->isEnabled() && !status->isVisible(), QStringLiteral("Reopening must not restart generation automatically"));
+    generate->click();
+    waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Reopened generation did not finish"));
+    for (const auto &source : sources) {
+        const auto after = store.source(source.id);
+        require(after && after->revision == source.revision && store.load(source.id),
+                QStringLiteral("Incremental generation did not fill caches without changing revisions"));
+    }
+    generate->click();
+    waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Repeated generation did not finish"));
+    require(status->text().contains(QStringLiteral("新增 0，复用 2，跳过 0，过期 0，失败 0")), status->text());
+}
+
 #ifdef PICMIND_SEMANTIC_UI
 const auto modelSetting = QStringLiteral("semantic/modelDirectory");
 const auto queryText = QStringLiteral("雪山下的湖泊");
+
+void selectSemanticDirectory(QWidget &window, const QString &directory)
+{
+    QTimer::singleShot(0, &window, [directory] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            dialog->setDirectory(directory);
+            dialog->selectFile(directory);
+            QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
+        }
+    });
+    namedWidget<QPushButton>(window, QStringLiteral("semanticModelButton"))->click();
+}
 
 void runSemanticUiTest(QSettings &settings)
 {
@@ -473,55 +627,132 @@ void runSemanticUiTest(QSettings &settings)
         require(namedWidget<QLabel>(window, QStringLiteral("semanticStatus"))->text().contains(QStringLiteral("请先选择")),
                 QStringLiteral("Return did not submit the Chinese query or show the missing-model hint"));
     }
-    settings.setValue(modelSetting, temporary.path());
+    const auto badDirectory = root.filePath(QStringLiteral("bad-model"));
+    require(root.mkdir(QStringLiteral("bad-model")), QStringLiteral("Could not create malformed model directory"));
+    for (const auto &name : {QStringLiteral("text.fp32.onnx"), QStringLiteral("image.fp32.onnx"), QStringLiteral("vocab.txt")}) {
+        QFile invalid(QDir(badDirectory).filePath(name));
+        const QByteArray bytes = name == QStringLiteral("vocab.txt")
+            ? QByteArrayLiteral("[PAD]\n[UNK]\n[CLS]\n[SEP]\n") : QByteArrayLiteral("invalid ONNX data");
+        require(invalid.open(QIODevice::WriteOnly) && invalid.write(bytes) == bytes.size(),
+                QStringLiteral("Could not create malformed model asset"));
+    }
     picmind::MainWindow window(data);
     window.show();
-    auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
-    auto *search = namedWidget<QPushButton>(window, QStringLiteral("semanticSearchButton"));
-    auto *back = namedWidget<QPushButton>(window, QStringLiteral("semanticBackButton"));
-    auto *status = namedWidget<QLabel>(window, QStringLiteral("semanticStatus"));
+    auto *choose = namedWidget<QPushButton>(window, QStringLiteral("semanticModelButton"));
+    auto *modelStatus = namedWidget<QLabel>(window, QStringLiteral("semanticModelStatus"));
     auto *gallery = namedWidget<QListView>(window, QStringLiteral("galleryView"));
     auto *navigation = namedWidget<QListWidget>(window, QStringLiteral("navigationList"));
     selectNavigation(*navigation, QStringLiteral("我的收藏"));
     const auto selectedId = gallery->currentIndex().data(Qt::UserRole);
-    query->setText(queryText);
-    search->click();
-    require(!search->isEnabled() && back->isVisible() && !navigation->isEnabled(),
-            QStringLiteral("Semantic search did not lock conflicting controls"));
-    waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Broken model search did not finish"));
-    require(status->text().contains(QStringLiteral("检索失败")) && gallery->model()->rowCount() == 0, status->text());
-    back->click();
-    require(!status->isVisible() && navigation->currentRow() == 1 && gallery->currentIndex().data(Qt::UserRole) == selectedId,
-            QStringLiteral("Back did not restore favorites and selection"));
-    search->click();
-    back->click();
-    waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Discarded search did not finish"));
-    require(!status->isVisible() && gallery->model()->rowCount() == 1 && gallery->currentIndex().data(Qt::UserRole) == selectedId,
-            QStringLiteral("Discarded result changed the gallery"));
-    settings.remove(modelSetting);
+    selectSemanticDirectory(window, badDirectory);
+    waitUntil([&] { return choose->isEnabled(); }, QStringLiteral("Malformed model validation did not finish"));
+    require(modelStatus->text().contains(QStringLiteral("模型验证失败")) && !settings.contains(modelSetting)
+                && navigation->currentRow() == 1 && gallery->currentIndex().data(Qt::UserRole) == selectedId,
+            modelStatus->text());
+    auto *generate = namedWidget<QPushButton>(window, QStringLiteral("generateFeaturesButton"));
+    generate->click();
+    waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Visual generation was blocked by bad model"));
+    require(namedWidget<QLabel>(window, QStringLiteral("featureGenerationStatus"))->text().contains(QStringLiteral("仅生成视觉")),
+            QStringLiteral("Failed model must leave visual-only mode available"));
 }
 
 void runRealSemanticUiTest(QSettings &settings, const QStringList &args)
 {
     const auto model = args[2];
-    const auto library = args[3];
     settings.setValue(modelSetting, model);
     QTemporaryDir empty;
     require(empty.isValid(), QStringLiteral("Could not create empty test library"));
     const auto submit = [](QWidget &window) {
         auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
-        query->setText(queryText);
         auto *search = namedWidget<QPushButton>(window, QStringLiteral("semanticSearchButton"));
+        waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Configured model did not finish validation"), 120000);
+        require(namedWidget<QLabel>(window, QStringLiteral("semanticModelStatus"))->text().contains(QStringLiteral("已验证")),
+                namedWidget<QLabel>(window, QStringLiteral("semanticModelStatus"))->text());
+        query->setText(queryText);
         search->click();
         waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Real semantic search did not finish"), 120000);
         return namedWidget<QLabel>(window, QStringLiteral("semanticStatus"))->text();
     };
     {
-        picmind::MainWindow window(empty.path());
+        const QDir root(empty.path());
+        const auto data = root.filePath(QStringLiteral("library"));
+        const auto png = root.filePath(QStringLiteral("湖泊.png"));
+        const auto bmp = root.filePath(QStringLiteral("其他.bmp"));
+        savePng(png, Qt::blue);
+        saveVisualFixture(bmp, Qt::green);
+        require(picmind::importImages(data, {png, bmp}, false).added == 2, QStringLiteral("Could not import real generation fixtures"));
+        picmind::MainWindow window(data);
         window.show();
-        const auto status = submit(window);
-        require(status.contains(QStringLiteral("picmind_semantic_backfill")), status);
+        require(submit(window).contains(QStringLiteral("尚无有效向量")), QStringLiteral("Missing-vector hint not shown"));
+        auto *back = namedWidget<QPushButton>(window, QStringLiteral("semanticBackButton"));
+        auto *search = namedWidget<QPushButton>(window, QStringLiteral("semanticSearchButton"));
+        auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
+        auto *status = namedWidget<QLabel>(window, QStringLiteral("semanticStatus"));
+        auto *gallery = namedWidget<QListView>(window, QStringLiteral("galleryView"));
+        auto *navigation = namedWidget<QListWidget>(window, QStringLiteral("navigationList"));
+        back->click();
+        auto *favorite = namedWidget<QPushButton>(window, QStringLiteral("favoriteButton"));
+        gallery->setCurrentIndex(gallery->model()->index(0, 0));
+        favorite->click();
+        selectNavigation(*navigation, QStringLiteral("我的收藏"));
+        const auto selectedId = gallery->currentIndex().data(Qt::UserRole);
+        query->setText(queryText);
+        search->click();
+        require(!search->isEnabled() && back->isVisible() && !navigation->isEnabled(),
+                QStringLiteral("Semantic search did not lock conflicting controls"));
+        back->click();
+        waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Discarded search did not finish"), 120000);
+        require(!status->isVisible() && navigation->currentRow() == 1 && gallery->model()->rowCount() == 1
+                    && gallery->currentIndex().data(Qt::UserRole) == selectedId,
+                QStringLiteral("Back did not restore favorites and selection, or a late result changed them"));
+        auto *generate = namedWidget<QPushButton>(window, QStringLiteral("generateFeaturesButton"));
+        auto *summary = namedWidget<QLabel>(window, QStringLiteral("featureGenerationStatus"));
+        generate->click();
+        waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Real feature generation did not finish"), 120000);
+        require(summary->text().contains(QStringLiteral("语义：新增 1，复用 0，跳过 1，过期 0，失败 0")), summary->text());
+        require(submit(window).contains(QStringLiteral("部分图片可搜（1 / 2")), status->text());
+        back->click();
+        selectSemanticDirectory(window, empty.path());
+        waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Invalid replacement validation did not finish"));
+        auto *modelStatus = namedWidget<QLabel>(window, QStringLiteral("semanticModelStatus"));
+        require(modelStatus->text().contains(QStringLiteral("继续使用已验证模型"))
+                    && settings.value(modelSetting).toString() == model,
+                modelStatus->text());
+        generate->click();
+        waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Real feature continuation did not finish"), 120000);
+        require(summary->text().contains(QStringLiteral("语义：新增 0，复用 1，跳过 1，过期 0，失败 0")), summary->text());
+        selectSemanticDirectory(window, model);
+        require(!search->isEnabled(), QStringLiteral("Selecting the same path did not restart model validation"));
+        require(submit(window).contains(QStringLiteral("部分图片可搜（1 / 2")), status->text());
+        require(status->text().contains(QStringLiteral("原图检查：1 项")), status->text());
+        back->click();
+        const auto secondPng = root.filePath(QStringLiteral("第二张.png"));
+        savePng(secondPng, Qt::red);
+        dropImage(window, secondPng);
+        waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Second original did not finish importing"));
+        generate->click();
+        waitUntil([&] { return generate->isEnabled(); }, QStringLiteral("Second semantic vector did not finish generating"), 120000);
+        require(submit(window).contains(QStringLiteral("原图检查：2 项")) && gallery->model()->rowCount() == 2, status->text());
+        auto *watcher = window.findChild<QFutureWatcherBase *>(QStringLiteral("semanticSearchWatcher"));
+        require(watcher != nullptr, QStringLiteral("Semantic search watcher not found"));
+        search->click();
+        // Let ranking finish, but do not deliver its callback until the original is gone.
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!watcher->isFinished() && elapsed.elapsed() < 120000)
+            QThread::msleep(5);
+        require(watcher->isFinished() && !search->isEnabled(), QStringLiteral("Could not pause before result application"));
+        require(QFile::remove(png), QStringLiteral("Could not remove the already-ranked original"));
+        waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Stale result did not finish"));
+        require(gallery->model()->rowCount() == 0 && status->text().contains(QStringLiteral("请重试")),
+                QStringLiteral("A stale ranked result was applied: %1").arg(status->text()));
+        require(submit(window).contains(QStringLiteral("不可读 1")) && gallery->model()->rowCount() == 1
+                    && gallery->model()->index(0, 0).data().toString().endsWith(QFileInfo(secondPng).fileName()),
+                QStringLiteral("Retry did not exclude the missing original before ranking: %1").arg(status->text()));
     }
+    if (args.size() == 3)
+        return;
+    const auto library = args[3];
     QProcess cli;
     cli.start(args[4], {library, model, QDir(model).filePath(QStringLiteral("vocab.txt")), queryText, QStringLiteral("20")});
     require(cli.waitForStarted() && cli.waitForFinished(120000) && cli.exitStatus() == QProcess::NormalExit && cli.exitCode() == 0,
@@ -550,6 +781,7 @@ int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    app.setAttribute(Qt::AA_DontUseNativeDialogs);
     try {
 #ifdef PICMIND_SEMANTIC_UI
         QTemporaryDir settingsDirectory;
@@ -557,9 +789,10 @@ int main(int argc, char *argv[])
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settingsDirectory.path());
-        QSettings settings(QStringLiteral("PicMind"), QStringLiteral("PicMind"));
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                           QStringLiteral("PicMind"), QStringLiteral("PicMind"));
         const auto args = app.arguments();
-        if (args.size() == 5 && args[1] == QStringLiteral("--real-semantic")) {
+        if ((args.size() == 3 || args.size() == 5) && args[1] == QStringLiteral("--real-semantic")) {
             runRealSemanticUiTest(settings, args);
             return 0;
         }
@@ -568,6 +801,8 @@ int main(int argc, char *argv[])
         runGalleryUiTest();
         runVisualSearchUiTest();
         runDuplicateUiTest();
+        runFeatureGenerationUiTest();
+        runMaintenanceUiTest();
         return 0;
     } catch (const std::exception &error) {
         qCritical().noquote() << QString::fromUtf8(error.what());
