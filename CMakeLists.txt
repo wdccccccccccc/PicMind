@@ -24,7 +24,8 @@ target_link_libraries(picmind_semantic_search_core PUBLIC picmind_semantic_store
 option(PICMIND_SEMANTIC_BACKFILL "Build the optional ONNX Runtime semantic backfill command" OFF)
 option(PICMIND_SEMANTIC_SEARCH "Build the optional ONNX Runtime semantic search command" OFF)
 option(PICMIND_SEMANTIC_BENCHMARK "Build the optional Exact/HNSW semantic benchmark" OFF)
-if(PICMIND_SEMANTIC_BACKFILL OR PICMIND_SEMANTIC_SEARCH OR PICMIND_SEMANTIC_BENCHMARK)
+option(PICMIND_SEMANTIC_UI "Enable Exact Chinese semantic search in the Qt gallery" OFF)
+if(PICMIND_SEMANTIC_BACKFILL OR PICMIND_SEMANTIC_SEARCH OR PICMIND_SEMANTIC_BENCHMARK OR PICMIND_SEMANTIC_UI)
     set(chinese_clip_binary_dir "${CMAKE_CURRENT_BINARY_DIR}/chinese_clip")
     function(picmind_add_chinese_clip)
         set(BUILD_TESTING OFF)
@@ -88,6 +89,14 @@ target_link_libraries(picmind_ui PUBLIC picmind_visual_search Qt6::Widgets Qt6::
 add_executable(PicMind WIN32 src/app/main.cpp)
 target_link_libraries(PicMind PRIVATE picmind_ui)
 
+if(PICMIND_SEMANTIC_UI)
+    target_compile_definitions(picmind_ui PUBLIC PICMIND_SEMANTIC_UI=1)
+    target_link_libraries(picmind_ui PRIVATE picmind_semantic_search_core picmind_semantic)
+    picmind_copy_ort_runtime(PicMind)
+    set(picmind_deploy_ort COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE:chinese_clip_ort>" "${CMAKE_BINARY_DIR}/dist/$<CONFIG>/")
+endif()
+
 add_executable(picmind_visual_benchmark EXCLUDE_FROM_ALL benchmarks/visual_benchmark.cpp)
 target_compile_definitions(picmind_visual_benchmark PRIVATE NOMINMAX PSAPI_VERSION=1)
 target_link_libraries(picmind_visual_benchmark PRIVATE picmind_visual_search Psapi)
@@ -98,6 +107,7 @@ add_custom_target(deploy
     COMMAND "$<TARGET_FILE:Qt6::windeployqt>" --dir "${CMAKE_BINARY_DIR}/dist/$<CONFIG>" --no-translations
             "${CMAKE_BINARY_DIR}/dist/$<CONFIG>/$<TARGET_FILE_NAME:PicMind>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:opencv_world>" "${CMAKE_BINARY_DIR}/dist/$<CONFIG>/"
+    ${picmind_deploy_ort}
     DEPENDS PicMind
     VERBATIM)
 
@@ -109,10 +119,13 @@ if(BUILD_TESTING)
     add_executable(picmind_gallery_ui_test tests/gallery_ui_test.cpp)
     target_link_libraries(picmind_gallery_ui_test PRIVATE picmind_ui)
     add_test(NAME gallery_ui COMMAND picmind_gallery_ui_test)
-
     add_executable(picmind_thumbnail_restart_test tests/thumbnail_restart_test.cpp)
     target_link_libraries(picmind_thumbnail_restart_test PRIVATE picmind_ui)
     add_test(NAME thumbnail_restart COMMAND picmind_thumbnail_restart_test)
+    if(PICMIND_SEMANTIC_UI)
+        picmind_copy_ort_runtime(picmind_gallery_ui_test)
+        picmind_copy_ort_runtime(picmind_thumbnail_restart_test)
+    endif()
 
     add_executable(picmind_visual_features_test tests/visual_features_test.cpp)
     target_link_libraries(picmind_visual_features_test PRIVATE picmind_visual ${OpenCV_LIBS})

@@ -18,6 +18,14 @@
 #include <QImage>
 #include <QLabel>
 #include <QListView>
+#ifdef PICMIND_SEMANTIC_UI
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QProcess>
+#include <QSettings>
+
+#include <cmath>
+#endif
 #include <QListWidget>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -41,7 +49,7 @@ void require(bool condition, const QString &message)
 }
 
 template <typename Predicate>
-void waitUntil(Predicate ready, const QString &message)
+void waitUntil(Predicate ready, const QString &message, qint64 timeoutMs = 10000)
 {
     QElapsedTimer timer;
     timer.start();
@@ -50,7 +58,7 @@ void waitUntil(Predicate ready, const QString &message)
         if (ready())
             return;
         QThread::msleep(5);
-    } while (timer.elapsed() < 10000);
+    } while (timer.elapsed() < timeoutMs);
     require(false, QStringLiteral("Timed out: %1").arg(message));
 }
 
@@ -436,6 +444,106 @@ void runDuplicateUiTest()
             QStringLiteral("Returning from a scan must leave the gallery unchanged"));
 }
 
+#ifdef PICMIND_SEMANTIC_UI
+const auto modelSetting = QStringLiteral("semantic/modelDirectory");
+const auto queryText = QStringLiteral("雪山下的湖泊");
+
+void runSemanticUiTest(QSettings &settings)
+{
+    QTemporaryDir temporary;
+    require(temporary.isValid(), QStringLiteral("Could not create semantic UI fixture"));
+    const QDir root(temporary.path());
+    const auto data = root.filePath(QStringLiteral("library"));
+    const auto image = root.filePath(QStringLiteral("湖泊.png"));
+    savePng(image, Qt::blue);
+    require(picmind::importImages(data, {image}, false).added == 1, QStringLiteral("Could not import test image"));
+    {
+        QString error;
+        picmind::Library library(data);
+        const auto records = library.images(error);
+        require(error.isEmpty() && records.size() == 1 && library.setFavorite(records.front().id, true, error), error);
+    }
+    {
+        picmind::MainWindow window(data);
+        window.show();
+        auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
+        query->setText(queryText);
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(query, &enter);
+        require(namedWidget<QLabel>(window, QStringLiteral("semanticStatus"))->text().contains(QStringLiteral("请先选择")),
+                QStringLiteral("Return did not submit the Chinese query or show the missing-model hint"));
+    }
+    settings.setValue(modelSetting, temporary.path());
+    picmind::MainWindow window(data);
+    window.show();
+    auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
+    auto *search = namedWidget<QPushButton>(window, QStringLiteral("semanticSearchButton"));
+    auto *back = namedWidget<QPushButton>(window, QStringLiteral("semanticBackButton"));
+    auto *status = namedWidget<QLabel>(window, QStringLiteral("semanticStatus"));
+    auto *gallery = namedWidget<QListView>(window, QStringLiteral("galleryView"));
+    auto *navigation = namedWidget<QListWidget>(window, QStringLiteral("navigationList"));
+    selectNavigation(*navigation, QStringLiteral("我的收藏"));
+    const auto selectedId = gallery->currentIndex().data(Qt::UserRole);
+    query->setText(queryText);
+    search->click();
+    require(!search->isEnabled() && back->isVisible() && !navigation->isEnabled(),
+            QStringLiteral("Semantic search did not lock conflicting controls"));
+    waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Broken model search did not finish"));
+    require(status->text().contains(QStringLiteral("检索失败")) && gallery->model()->rowCount() == 0, status->text());
+    back->click();
+    require(!status->isVisible() && navigation->currentRow() == 1 && gallery->currentIndex().data(Qt::UserRole) == selectedId,
+            QStringLiteral("Back did not restore favorites and selection"));
+    search->click();
+    back->click();
+    waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Discarded search did not finish"));
+    require(!status->isVisible() && gallery->model()->rowCount() == 1 && gallery->currentIndex().data(Qt::UserRole) == selectedId,
+            QStringLiteral("Discarded result changed the gallery"));
+    settings.remove(modelSetting);
+}
+
+void runRealSemanticUiTest(QSettings &settings, const QStringList &args)
+{
+    const auto model = args[2];
+    const auto library = args[3];
+    settings.setValue(modelSetting, model);
+    QTemporaryDir empty;
+    require(empty.isValid(), QStringLiteral("Could not create empty test library"));
+    const auto submit = [](QWidget &window) {
+        auto *query = namedWidget<QLineEdit>(window, QStringLiteral("semanticQuery"));
+        query->setText(queryText);
+        auto *search = namedWidget<QPushButton>(window, QStringLiteral("semanticSearchButton"));
+        search->click();
+        waitUntil([&] { return search->isEnabled(); }, QStringLiteral("Real semantic search did not finish"), 120000);
+        return namedWidget<QLabel>(window, QStringLiteral("semanticStatus"))->text();
+    };
+    {
+        picmind::MainWindow window(empty.path());
+        window.show();
+        const auto status = submit(window);
+        require(status.contains(QStringLiteral("picmind_semantic_backfill")), status);
+    }
+    QProcess cli;
+    cli.start(args[4], {library, model, QDir(model).filePath(QStringLiteral("vocab.txt")), queryText, QStringLiteral("20")});
+    require(cli.waitForStarted() && cli.waitForFinished(120000) && cli.exitStatus() == QProcess::NormalExit && cli.exitCode() == 0,
+            QStringLiteral("Exact CLI failed: %1").arg(QString::fromUtf8(cli.readAllStandardError())));
+    const auto expected = QString::fromUtf8(cli.readAllStandardOutput()).split(u'\n', Qt::SkipEmptyParts);
+    require(expected.size() == 20, QStringLiteral("Real fixture must have at least 20 vectors"));
+    picmind::MainWindow window(library);
+    window.show();
+    const auto status = submit(window);
+    const auto *gallery = namedWidget<QListView>(window, QStringLiteral("galleryView"));
+    require(status.contains(QStringLiteral("Exact 检索完成")) && gallery->model()->rowCount() == expected.size(), status);
+    for (int row = 0; row < expected.size(); ++row) {
+        const auto fields = expected[row].split(u'\t');
+        const auto index = gallery->model()->index(row, 0);
+        require(fields.size() == 3 && index.data(Qt::UserRole).toLongLong() == fields[0].toLongLong()
+                    && std::abs(index.data(Qt::UserRole + 1).toDouble() - fields[1].toDouble()) <= 1e-9,
+                QStringLiteral("Exact GUI/CLI ID or score mismatch at rank %1").arg(row + 1));
+    }
+    qInfo("Exact GUI/CLI: all 20 IDs, order and cosine scores match (tolerance 1e-9).");
+}
+#endif
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -443,6 +551,20 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     try {
+#ifdef PICMIND_SEMANTIC_UI
+        QTemporaryDir settingsDirectory;
+        require(settingsDirectory.isValid(), QStringLiteral("Could not isolate semantic UI settings"));
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDirectory.path());
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settingsDirectory.path());
+        QSettings settings(QStringLiteral("PicMind"), QStringLiteral("PicMind"));
+        const auto args = app.arguments();
+        if (args.size() == 5 && args[1] == QStringLiteral("--real-semantic")) {
+            runRealSemanticUiTest(settings, args);
+            return 0;
+        }
+        runSemanticUiTest(settings);
+#endif
         runGalleryUiTest();
         runVisualSearchUiTest();
         runDuplicateUiTest();

@@ -39,6 +39,12 @@ private:
     void finishVisualJob();
     void leaveVisualSearch();
     void updateVisualControls();
+#ifdef PICMIND_SEMANTIC_UI
+    void chooseSemanticModel();
+    void startSemanticSearch();
+    void finishSemanticSearch();
+    void updateSemanticModelStatus();
+#endif
 };
 
 } // namespace picmind
