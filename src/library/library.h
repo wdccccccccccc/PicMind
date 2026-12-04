@@ -30,6 +30,7 @@ public:
 private:
     friend struct ImportWriter;
     friend class FeatureStore;
+    friend class SemanticVectorStore;
     QString directory_;
     QSqlDatabase db_;
 };

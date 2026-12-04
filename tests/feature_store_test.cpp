@@ -179,8 +179,8 @@ void testMigration(bool conflict)
     require(error.isEmpty() && records.size() == 1 && records.first().id == 7 && records.first().favorite,
             QStringLiteral("Migrated favorite is missing from Library: %1").arg(error));
     const TestDatabase db(directory);
-    require(db.scalar(versionSql) == 3 && db.scalar(featureTableCountSql) == 1,
-            QStringLiteral("Library did not migrate v1 to v3"));
+    require(db.scalar(versionSql) == 4 && db.scalar(featureTableCountSql) == 1,
+            QStringLiteral("Library did not migrate v1 to v4"));
     require(db.rows(imageSql, 14) == images && db.rows(rootSql, 5) == roots,
             QStringLiteral("Migration modified the existing image or library root"));
     require(db.scalar(QStringLiteral("SELECT count(*) FROM image_features")) == 0

@@ -15,6 +15,36 @@ add_library(picmind_library STATIC src/library/library.cpp)
 target_link_libraries(picmind_library PUBLIC Qt6::Gui Qt6::Sql)
 target_include_directories(picmind_library PUBLIC src)
 
+add_library(picmind_semantic_store STATIC src/db/semantic_vector_store.cpp)
+target_link_libraries(picmind_semantic_store PUBLIC picmind_library)
+
+option(PICMIND_SEMANTIC_BACKFILL "Build the optional ONNX Runtime semantic backfill command" OFF)
+if(PICMIND_SEMANTIC_BACKFILL)
+    set(chinese_clip_binary_dir "${CMAKE_CURRENT_BINARY_DIR}/chinese_clip")
+    function(picmind_add_chinese_clip)
+        set(BUILD_TESTING OFF)
+        set(CHINESE_CLIP_IMAGE_VALIDATION ON)
+        set(CHINESE_CLIP_ONNX_VALIDATION ON)
+        set(CHINESE_CLIP_SEMANTIC ON)
+        add_subdirectory(validation/chinese_clip "${chinese_clip_binary_dir}")
+    endfunction()
+    picmind_add_chinese_clip()
+
+    function(picmind_copy_ort_runtime target)
+        if(WIN32)
+            # Use the pinned SDK DLL rather than any system-wide ONNX Runtime.
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:chinese_clip_ort>" "$<TARGET_FILE_DIR:${target}>"
+                VERBATIM)
+        endif()
+    endfunction()
+
+    add_executable(picmind_semantic_backfill src/semantic/semantic_backfill_main.cpp)
+    target_link_libraries(picmind_semantic_backfill PRIVATE picmind_semantic_store picmind_semantic)
+    picmind_copy_ort_runtime(picmind_semantic_backfill)
+endif()
+
 find_package(OpenCV 4.11.0 EXACT REQUIRED COMPONENTS core imgproc)
 add_library(picmind_visual STATIC src/imaging/visual_features.cpp)
 target_link_libraries(picmind_visual PUBLIC picmind_library PRIVATE ${OpenCV_LIBS})
@@ -84,6 +114,28 @@ if(BUILD_TESTING)
     set_tests_properties(visual_phash visual_hsv feature_store visual_search duplicate_search PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_world>"
         TIMEOUT 30)
+
+    add_executable(picmind_semantic_vector_store_test tests/semantic_vector_store_test.cpp)
+    target_link_libraries(picmind_semantic_vector_store_test PRIVATE picmind_semantic_store)
+    add_test(NAME semantic_vector_store COMMAND picmind_semantic_vector_store_test)
+    set_tests_properties(semantic_vector_store PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+        TIMEOUT 30)
+
+    if(PICMIND_SEMANTIC_BACKFILL AND CHINESE_CLIP_MODEL_DIR)
+        add_executable(picmind_semantic_vector_store_real_test tests/semantic_vector_store_test.cpp)
+        set_target_properties(picmind_semantic_vector_store_real_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/semantic-real-test")
+        target_compile_definitions(picmind_semantic_vector_store_real_test PRIVATE PICMIND_TEST_REAL_SEMANTIC=1)
+        target_link_libraries(picmind_semantic_vector_store_real_test PRIVATE picmind_semantic_store picmind_semantic)
+        picmind_copy_ort_runtime(picmind_semantic_vector_store_real_test)
+        add_test(NAME semantic_vector_store_real COMMAND picmind_semantic_vector_store_real_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/astronaut.png" "${CHINESE_CLIP_MODEL_DIR}"
+            "${chinese_clip_binary_dir}/vocab.txt")
+        set_tests_properties(semantic_vector_store_real PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+            TIMEOUT 900)
+    endif()
 
     set_tests_properties(gallery_import gallery_ui thumbnail_restart PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;PATH=path_list_prepend:$<TARGET_FILE_DIR:opencv_world>"

@@ -164,6 +164,8 @@ void testExact(const QString &photo)
     }
     sql(directory, QStringLiteral("UPDATE images SET status='inactive' WHERE id=%1").arg(id(6)));
     sql(directory, QStringLiteral("DROP INDEX image_features_sha256_idx"));
+    sql(directory, QStringLiteral("DROP TRIGGER image_semantic_vectors_invalidate"));
+    sql(directory, QStringLiteral("DROP TABLE image_semantic_vectors"));
     sql(directory, QStringLiteral("PRAGMA user_version=2"));
     require(QFile::remove(missing), QStringLiteral("Could not remove fixture file"));
     QFile changedFile(changed);
@@ -175,7 +177,7 @@ void testExact(const QString &photo)
     auto result = findDuplicates(directory, 0);
     require(result.exactGroups == expected && result.skipped == 2 && !result.canceled,
             QStringLiteral("Wrong byte-identical groups or skip count"));
-    require(sql(directory, QStringLiteral("PRAGMA user_version")).toInt() == 3 &&
+    require(sql(directory, QStringLiteral("PRAGMA user_version")).toInt() == 4 &&
                 sql(directory, QStringLiteral("SELECT count(*) FROM sqlite_master WHERE type='index' "
                                                "AND name='image_features_sha256_idx'")).toInt() == 1,
             QStringLiteral("Missing v2 to v3 SHA-256 index migration"));

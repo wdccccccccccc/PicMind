@@ -20,7 +20,7 @@ namespace picmind {
 namespace {
 
 constexpr int batchSize = 32;
-constexpr int schemaVersion = 3;
+constexpr int schemaVersion = 4;
 
 [[noreturn]] void fail(const QString &message)
 {
@@ -86,6 +86,29 @@ void createFeatureSchema(const QSqlDatabase &db)
                                "ON feature_buckets(image_id, feature_kind, feature_version)"));
 }
 
+void createSemanticSchema(const QSqlDatabase &db)
+{
+    execute(db, QStringLiteral(R"sql(
+        CREATE TABLE image_semantic_vectors (
+            image_id INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+            model_key TEXT NOT NULL CHECK (typeof(model_key)='text' AND length(model_key)=64
+                                           AND model_key NOT GLOB '*[^0-9a-f]*'),
+            content_revision INTEGER NOT NULL CHECK (content_revision > 0),
+            dimension INTEGER NOT NULL CHECK (dimension=512),
+            payload BLOB NOT NULL CHECK (typeof(payload)='blob' AND length(payload)=2048),
+            PRIMARY KEY (image_id, model_key)
+        )
+    )sql"));
+    execute(db, QStringLiteral(R"sql(
+        CREATE TRIGGER image_semantic_vectors_invalidate
+        AFTER UPDATE OF content_revision, status ON images
+        WHEN NEW.content_revision != OLD.content_revision OR NEW.status != 'active'
+        BEGIN
+            DELETE FROM image_semantic_vectors WHERE image_id=NEW.id;
+        END
+    )sql"));
+}
+
 void initialize(const QSqlDatabase &db)
 {
     execute(db, QStringLiteral("PRAGMA foreign_keys=ON"));
@@ -99,18 +122,20 @@ void initialize(const QSqlDatabase &db)
     execute(db, QStringLiteral("BEGIN IMMEDIATE"));
     try {
         const int current = databaseVersion(db);
+        if (current < 0 || current > schemaVersion)
+            fail(QStringLiteral("图库数据库版本不受支持：%1").arg(current));
         if (current == 0)
             createBaseSchema(db);
-        if (current == 0 || current == 1)
+        if (current < 2)
             createFeatureSchema(db);
-        if (current >= 0 && current < schemaVersion) {
+        if (current < 3)
             execute(db, QStringLiteral(
                 "CREATE INDEX image_features_sha256_idx ON image_features(payload, content_revision, image_id) "
                 "WHERE feature_kind='sha256' AND feature_version=1"));
+        if (current < 4)
+            createSemanticSchema(db);
+        if (current != schemaVersion)
             execute(db, QStringLiteral("PRAGMA user_version=%1").arg(schemaVersion));
-        } else if (current != schemaVersion) {
-            fail(QStringLiteral("图库数据库版本不受支持：%1").arg(current));
-        }
         execute(db, QStringLiteral("COMMIT"));
     } catch (...) {
         QSqlQuery rollback(db);
