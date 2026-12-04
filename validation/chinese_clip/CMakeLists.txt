@@ -74,3 +74,71 @@ if(CHINESE_CLIP_IMAGE_VALIDATION)
         endforeach()
     endif()
 endif()
+
+option(CHINESE_CLIP_ONNX_VALIDATION "Build the independent ONNX Runtime CPU validation" OFF)
+if(CHINESE_CLIP_ONNX_VALIDATION)
+    if(NOT CHINESE_CLIP_IMAGE_VALIDATION)
+        message(FATAL_ERROR "CHINESE_CLIP_ONNX_VALIDATION requires CHINESE_CLIP_IMAGE_VALIDATION=ON.")
+    endif()
+    set(CHINESE_CLIP_ORT_ROOT "" CACHE PATH "Extracted official ONNX Runtime 1.23.2 CPU SDK")
+    set(CHINESE_CLIP_MODEL_DIR "" CACHE PATH "Directory containing the exported Chinese-CLIP ONNX models")
+    if(NOT CHINESE_CLIP_ORT_ROOT OR NOT EXISTS "${CHINESE_CLIP_ORT_ROOT}/include/onnxruntime_cxx_api.h")
+        message(FATAL_ERROR "Set CHINESE_CLIP_ORT_ROOT to the extracted ONNX Runtime 1.23.2 CPU SDK.")
+    endif()
+    add_library(chinese_clip_ort SHARED IMPORTED)
+    if(WIN32)
+        if(NOT EXISTS "${CHINESE_CLIP_ORT_ROOT}/lib/onnxruntime.lib" OR
+           NOT EXISTS "${CHINESE_CLIP_ORT_ROOT}/lib/onnxruntime.dll")
+            message(FATAL_ERROR "CHINESE_CLIP_ORT_ROOT must contain lib/onnxruntime.lib and lib/onnxruntime.dll.")
+        endif()
+        set_target_properties(chinese_clip_ort PROPERTIES
+            IMPORTED_IMPLIB "${CHINESE_CLIP_ORT_ROOT}/lib/onnxruntime.lib"
+            IMPORTED_LOCATION "${CHINESE_CLIP_ORT_ROOT}/lib/onnxruntime.dll")
+    else()
+        find_library(ort_library NAMES onnxruntime PATHS "${CHINESE_CLIP_ORT_ROOT}/lib" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+        set_target_properties(chinese_clip_ort PROPERTIES IMPORTED_LOCATION "${ort_library}")
+    endif()
+    target_include_directories(chinese_clip_ort INTERFACE "${CHINESE_CLIP_ORT_ROOT}/include")
+
+    add_library(chinese_clip_onnx STATIC cpp/onnx_inference.cpp)
+    set_target_properties(chinese_clip_onnx PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_features(chinese_clip_onnx PUBLIC cxx_std_17)
+    target_include_directories(chinese_clip_onnx PUBLIC cpp)
+    target_link_libraries(chinese_clip_onnx PUBLIC chinese_clip_ort)
+    if(MSVC)
+        target_compile_options(chinese_clip_onnx PRIVATE /utf-8 /W4 /fp:precise)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(chinese_clip_onnx PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+
+    if(BUILD_TESTING)
+        if(NOT CHINESE_CLIP_MODEL_DIR)
+            message(FATAL_ERROR "Set CHINESE_CLIP_MODEL_DIR to the directory used for the exported ONNX models.")
+        endif()
+        add_executable(chinese_clip_onnx_probe tests/onnx_probe.cpp cpp/image_decode_qt.cpp)
+        set_target_properties(chinese_clip_onnx_probe PROPERTIES CXX_EXTENSIONS OFF)
+        target_link_libraries(chinese_clip_onnx_probe PRIVATE
+            chinese_clip_onnx chinese_clip_tokenizer chinese_clip_image_preprocess Qt6::Gui)
+        if(MSVC)
+            target_compile_options(chinese_clip_onnx_probe PRIVATE /utf-8 /W4 /fp:precise)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(chinese_clip_onnx_probe PRIVATE -fno-fast-math -ffp-contract=off)
+        endif()
+        add_test(NAME chinese_clip_onnx_parity
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/python/onnx_parity.py"
+                "${CHINESE_CLIP_SOURCE}" "${GIT_EXECUTABLE}" "${CHINESE_CLIP_COMMIT}" "${CHINESE_CLIP_VOCAB_SHA256}"
+                "${CHINESE_CLIP_MODEL_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/data/astronaut.png"
+                "$<TARGET_FILE:chinese_clip_onnx_probe>")
+        set_tests_properties(chinese_clip_onnx_parity PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" TIMEOUT 900)
+        if(WIN32)
+            # Windows searches System32 before PATH; use the pinned DLL beside the probe.
+            add_custom_command(TARGET chinese_clip_onnx_probe POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:chinese_clip_ort>" "$<TARGET_FILE_DIR:chinese_clip_onnx_probe>"
+                VERBATIM)
+            set_tests_properties(chinese_clip_onnx_parity PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        endif()
+    endif()
+endif()
