@@ -1,0 +1,11 @@
+Pillow 11.0.0 (HPND; see PILLOW-LICENSE.txt)
+Repository: https://github.com/python-pillow/Pillow
+Commit: 204aae6682fc936f5350b3fe70335776f81480a7
+SHA-256 (checkout with core.autocrlf=false):
+cf234c27a3f275f5a050f4df3946f8855704226fe4e7ca8b33928cbcecbced37  LICENSE
+47512c519151720fb1b740f0c7d2df6bcf2a2576a70ca6393a0c063197efbe12  src/PIL/Image.py
+62ba9de5b9a61f08cc5908496f91df1a8b08c5418854bc257d38b5a57cc8758c  src/_imaging.c
+28af54f7249c6f33b65afa4dde457c8cb42a5ef5febc1011a18951b5383d8260  src/libImaging/Resample.c
+2eecfe0e1adbe0f8be43ab6dbaefa55e25a68f16719519c8dd784f72ee564987  src/libImaging/Convert.c
+97786f3fa35c30f820b008df7e458847dea4cd642beb9f8734f4993069a71d4a  src/libImaging/Geometry.c
+14db738ae611eaa1022b04b7ce19ad70ba90972ee0a19c8c7ab2ccd6edaae015  src/libImaging/ImagingUtils.h

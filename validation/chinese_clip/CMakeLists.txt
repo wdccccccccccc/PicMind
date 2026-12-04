@@ -44,3 +44,33 @@ if(BUILD_TESTING)
     set_tests_properties(chinese_clip_tokenizer_parity PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" TIMEOUT 90)
 endif()
+
+option(CHINESE_CLIP_IMAGE_VALIDATION "Build the independent image preprocessing validation" OFF)
+if(CHINESE_CLIP_IMAGE_VALIDATION)
+    add_library(chinese_clip_image_preprocess STATIC cpp/image_preprocess.cpp)
+    target_compile_features(chinese_clip_image_preprocess PUBLIC cxx_std_17)
+    target_include_directories(chinese_clip_image_preprocess PUBLIC cpp)
+    if(MSVC)
+        target_compile_options(chinese_clip_image_preprocess PRIVATE /utf-8 /W4 /fp:precise)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(chinese_clip_image_preprocess PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+
+    if(BUILD_TESTING)
+        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui)
+        add_executable(chinese_clip_image_probe tests/image_probe.cpp cpp/image_decode_qt.cpp)
+        target_link_libraries(chinese_clip_image_probe PRIVATE chinese_clip_image_preprocess Qt6::Gui)
+        if(MSVC)
+            target_compile_options(chinese_clip_image_probe PRIVATE /utf-8 /W4)
+        endif()
+        foreach(mode IN ITEMS raw file)
+            add_test(NAME chinese_clip_image_parity_${mode}
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/python/image_parity.py"
+                    "${CHINESE_CLIP_SOURCE}" "${GIT_EXECUTABLE}" "${CHINESE_CLIP_COMMIT}" "${CHINESE_CLIP_VOCAB_SHA256}"
+                    "$<TARGET_FILE:chinese_clip_image_probe>" "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/data/astronaut.png" "${mode}")
+            set_tests_properties(chinese_clip_image_parity_${mode} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+                TIMEOUT 90)
+        endforeach()
+    endif()
+endif()
