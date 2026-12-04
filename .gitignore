@@ -1,0 +1,14 @@
+/build/
+/.trae/
+/.screenshots/
+/.vs/
+/.vscode/
+/测试图片/
+/屏幕截图*.png
+/*.docx
+CMakeUserPresets.json
+__pycache__/
+*.pyc
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

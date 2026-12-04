@@ -1,0 +1,21 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-x64",
+      "cacheVariables": {
+        "Qt6_DIR": "$env{LOCALAPPDATA}/PicMind/Qt/6.8.3/msvc2022_64/lib/cmake/Qt6",
+        "OpenCV_DIR": "$env{LOCALAPPDATA}/PicMind/OpenCV/4.11.0/opencv/build/x64/vc16/lib"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "windows-x64", "configuration": "Release" }
+  ],
+  "testPresets": [
+    { "name": "release", "configurePreset": "windows-x64", "configuration": "Release", "output": { "outputOnFailure": true } }
+  ]
+}
