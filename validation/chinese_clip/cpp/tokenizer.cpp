@@ -201,6 +201,11 @@ ChineseClipTokenizer::ChineseClipTokenizer(std::filesystem::path vocabPath) {
     if (!line.empty()) {
         addLine();
     }
+    if (vocab_.find(U"[PAD]") == vocab_.end() || vocab_.at(U"[PAD]") != 0 ||
+        vocab_.find(U"[UNK]") == vocab_.end() || vocab_.find(U"[CLS]") == vocab_.end() ||
+        vocab_.find(U"[SEP]") == vocab_.end()) {
+        throw std::runtime_error("Invalid Chinese-CLIP vocabulary special tokens");
+    }
 }
 
 std::array<std::int64_t, 52> ChineseClipTokenizer::tokenize(std::string_view text) const {

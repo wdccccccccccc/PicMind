@@ -1,5 +1,8 @@
 #include "onnx_inference.hpp"
 
+#ifdef CHINESE_CLIP_TEST_SESSION_COUNT
+#include <atomic>
+#endif
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -93,12 +96,31 @@ OnnxFeatures run(Ort::Session& session, const char* input, const char* output,
     return features;
 }
 
+#ifdef CHINESE_CLIP_TEST_SESSION_COUNT
+std::atomic<std::size_t> sessionCreationCount{0};
+#endif
+
+Ort::Session makeSession(const Ort::Env& env, const std::filesystem::path& path,
+                         const Ort::SessionOptions& options) {
+    Ort::Session session(env, path.c_str(), options);
+#ifdef CHINESE_CLIP_TEST_SESSION_COUNT
+    sessionCreationCount.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return session;
+}
+
 }  // namespace
+
+#ifdef CHINESE_CLIP_TEST_SESSION_COUNT
+std::size_t sessionCreationCountForTesting() noexcept {
+    return sessionCreationCount.load(std::memory_order_relaxed);
+}
+#endif
 
 ChineseClipOnnx::ChineseClipOnnx(const std::filesystem::path& modelDir)
     : env_(makeEnvironment()), options_(makeSessionOptions()),
-      text_(env_, (modelDir / "text.fp32.onnx").c_str(), options_),
-      image_(env_, (modelDir / "image.fp32.onnx").c_str(), options_) {
+      text_(makeSession(env_, modelDir / onnxTextFilename, options_)),
+      image_(makeSession(env_, modelDir / onnxImageFilename, options_)) {
     checkSession(text_, textInput, textOutput, textShape, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64);
     checkSession(image_, imageInput, imageOutput, imageShape, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
 }

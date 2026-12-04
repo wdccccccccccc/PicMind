@@ -157,21 +157,24 @@ def ort_outputs(ort, paths, samples):
     return outputs
 
 
-def compare(stage, reference, outputs, native_matrix=None):
+def compare(stage, reference, outputs, native_matrix=None, *, normalized_only=False):
     for tower, expected in reference.items():
         max_raw, max_normalized, min_cosine = 0.0, 0.0, 1.0
         for label, (ref_raw, ref_norm) in expected.items():
             context = f"{stage} / {tower} / {label}"
             raw, norm = outputs[tower][label]
-            actual = checked_features(f"{context} / raw", raw).astype(np.float64)
+            if not normalized_only:
+                actual = checked_features(f"{context} / raw", raw).astype(np.float64)
+                expected_raw = ref_raw.astype(np.float64)
+                raw_delta = np.abs(actual - expected_raw)[0]
+                raw_limit = ABS_TOL + REL_TOL * np.abs(expected_raw)[0]
+                if np.any(raw_delta > raw_limit):
+                    index = int(np.argmax(raw_delta - raw_limit))
+                    raise RuntimeError(f"{context} / raw[{index}]: got {raw[0, index]:.9g}, "
+                                       f"expected {ref_raw[0, index]:.9g}; abs error {raw_delta[index]:.9g} "
+                                       f"exceeds {raw_limit[index]:.9g}")
+                max_raw = max(max_raw, float(raw_delta.max()))
             normal = checked_features(f"{context} / normalized", norm).astype(np.float64)
-            raw_delta = np.abs(actual - ref_raw.astype(np.float64))[0]
-            raw_limit = ABS_TOL + REL_TOL * np.abs(ref_raw.astype(np.float64))[0]
-            if np.any(raw_delta > raw_limit):
-                index = int(np.argmax(raw_delta - raw_limit))
-                raise RuntimeError(f"{context} / raw[{index}]: got {raw[0, index]:.9g}, "
-                                   f"expected {ref_raw[0, index]:.9g}; abs error {raw_delta[index]:.9g} "
-                                   f"exceeds {raw_limit[index]:.9g}")
             expected_normal = ref_norm.astype(np.float64)
             norm_delta = np.abs(normal - expected_normal)[0]
             index = int(np.argmax(norm_delta))
@@ -180,10 +183,10 @@ def compare(stage, reference, outputs, native_matrix=None):
             if norm_delta[index] > ABS_TOL or cosine < MIN_COSINE:
                 raise RuntimeError(f"{context} / normalized[{index}]: max abs error {norm_delta[index]:.9g}, "
                                    f"cosine {cosine:.9g}; limits {ABS_TOL:g}, {MIN_COSINE:g}")
-            max_raw = max(max_raw, float(raw_delta.max()))
             max_normalized = max(max_normalized, float(norm_delta[index]))
             min_cosine = min(min_cosine, cosine)
-        print(f"{stage} / {tower}: {len(expected)} samples; max raw abs error {max_raw:.9g}, "
+        raw_summary = "" if normalized_only else f"max raw abs error {max_raw:.9g}, "
+        print(f"{stage} / {tower}: {len(expected)} samples; {raw_summary}"
               f"max normalized abs error {max_normalized:.9g}, min cosine {min_cosine:.12g}", flush=True)
 
     def matrix(values):
@@ -202,15 +205,21 @@ def compare(stage, reference, outputs, native_matrix=None):
           f"max abs error {delta[i, j]:.9g} [{image_label}, {text_label}]", flush=True)
 
 
-def run_probe(probe, model_dir, vocab, mode, source, result):
-    run = subprocess.run([probe, model_dir, vocab, mode, source, result], capture_output=True)
+def run_probe(probe, model_dir, vocab, mode, source, result, *extra):
+    run = subprocess.run([probe, model_dir, vocab, mode, source, result, *extra], capture_output=True)
     if run.returncode:
         details = (run.stdout + run.stderr).decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"C++ probe / {mode} / {source.name}: exit {run.returncode}: {details}")
 
 
+def write_manifest(path, rows):
+    if any(any(ch in field for ch in "\t\r\n") for row in rows for field in row):
+        raise RuntimeError("C++ batch manifest fields cannot contain tabs or newlines")
+    path.write_bytes("".join("\t".join(row) + "\n" for row in rows).encode("utf-8"))
+
+
 def cpp_outputs(probe, model_dir, vocab, directory, samples, probe_mode):
-    requests = []
+    requests, file_requests = [], []
     outputs = {stage: {tower: {} for tower in TOWERS} for stage in ("matched", "end-to-end")}
     for tower, (shape, dtype, _) in TOWERS.items():
         matched_mode, file_mode = ("text-ids", "text-utf8") if tower == "text" else ("image-tensor", "image-file")
@@ -223,6 +232,7 @@ def cpp_outputs(probe, model_dir, vocab, directory, samples, probe_mode):
                 file_source.write_bytes(original.encode("utf-8"))
             else:
                 file_source = original
+            file_requests.append((tower, label, file_mode, file_source))
             for stage, mode, source in (("matched", matched_mode, matched_source),
                                         ("end-to-end", file_mode, file_source)):
                 result = directory / f"{mode}-{label}.result"
@@ -235,9 +245,7 @@ def cpp_outputs(probe, model_dir, vocab, directory, samples, probe_mode):
         matrix_result = directory / "similarity.result"
         rows = [tuple(map(str, (mode, source, result))) for _, _, _, mode, source, result, *_ in requests]
         rows.append(("similarity", str(placeholder), str(matrix_result)))
-        if any(any(ch in field for ch in "\t\r\n") for row in rows for field in row):
-            raise RuntimeError("C++ batch manifest fields cannot contain tabs or newlines")
-        manifest.write_bytes("".join("\t".join(row) + "\n" for row in rows).encode("utf-8"))
+        write_manifest(manifest, rows)
         run_probe(probe, model_dir, vocab, "batch", manifest, placeholder)
     else:
         for _, _, _, mode, source, result, *_ in requests:
@@ -278,7 +286,42 @@ def cpp_outputs(probe, model_dir, vocab, directory, samples, probe_mode):
             raise RuntimeError(f"{context}: binary result has {len(data)} bytes, expected {size}")
         native_matrix = checked_array(context, np.frombuffer(data, dtype=dtype).reshape(matrix_shape),
                                       matrix_shape, dtype)
-    return outputs, native_matrix
+    return outputs, native_matrix, file_requests
+
+
+def zero_models(onnx, directory):
+    helper = onnx.helper
+    directory.mkdir()
+    for tower, (shape, _, _) in TOWERS.items():
+        input_type = onnx.TensorProto.INT64 if tower == "text" else onnx.TensorProto.FLOAT
+        output = f"unnorm_{tower}_features"
+        zeros = helper.make_tensor("zeros", onnx.TensorProto.FLOAT, FEATURE_SHAPE, [0.0] * FEATURE_SHAPE[1])
+        graph = helper.make_graph([helper.make_node("Constant", [], [output], value=zeros)], tower,
+                                  [helper.make_tensor_value_info(tower, input_type, shape)],
+                                  [helper.make_tensor_value_info(output, onnx.TensorProto.FLOAT, FEATURE_SHAPE)])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", LOCK["onnx"]["opset"])])
+        onnx.checker.check_model(model)
+        onnx.save(model, str(directory / f"{tower}.fp32.onnx"))
+
+
+def semantic_outputs(probe, model_dir, vocab, directory, requests, onnx):
+    manifest = directory / "semantic-requests.tsv"
+    result = directory / "semantic.result"
+    invalid_models = directory / "zero-models"
+    zero_models(onnx, invalid_models)
+    write_manifest(manifest, [(mode, str(source)) for _, _, mode, source in requests])
+    run_probe(probe, model_dir, vocab, "batch", manifest, result, invalid_models)
+
+    dtype = np.dtype("<f4")
+    data = result.read_bytes()
+    size = len(requests) * FEATURE_SHAPE[1] * dtype.itemsize
+    if len(data) != size:
+        raise RuntimeError(f"C++ semantic probe: binary result has {len(data)} bytes, expected {size}")
+    vectors = np.frombuffer(data, dtype=dtype).reshape(len(requests), *FEATURE_SHAPE)
+    outputs = {tower: {} for tower in TOWERS}
+    for (tower, label, _, _), vector in zip(requests, vectors):
+        outputs[tower][label] = (None, vector)
+    return outputs
 
 
 def main():
@@ -290,6 +333,7 @@ def main():
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("image_fixture", type=Path)
     parser.add_argument("cpp_probe", type=Path, nargs="?")
+    parser.add_argument("semantic_probe", type=Path, nargs="?")
     parser.add_argument("--probe-mode", choices=("batch", "single"), default="batch",
                         help="use batch (default) for the native matrix, or one process per sample for debugging")
     args = parser.parse_args()
@@ -314,10 +358,16 @@ def main():
         paths = checked_models(model_dir, onnx)
         compare("Python ORT", reference, ort_outputs(ort, paths, samples))
         if args.cpp_probe is not None:
-            cpp, native_matrix = cpp_outputs(args.cpp_probe.resolve(strict=True), model_dir,
-                                             source / "cn_clip/clip/vocab.txt", directory, samples, args.probe_mode)
+            vocab = source / "cn_clip/clip/vocab.txt"
+            cpp, native_matrix, file_requests = cpp_outputs(args.cpp_probe.resolve(strict=True), model_dir,
+                                                           vocab, directory, samples, args.probe_mode)
             compare("C++ ORT matched", reference, cpp["matched"])
             compare("C++ ORT end-to-end", reference, cpp["end-to-end"], native_matrix)
+            if args.semantic_probe is not None:
+                semantic = semantic_outputs(args.semantic_probe.resolve(strict=True), model_dir, vocab,
+                                            directory, file_requests, onnx)
+                compare("C++ semantic vs C++ ORT end-to-end", cpp["end-to-end"], semantic, normalized_only=True)
+                compare("C++ semantic vs official PyTorch", reference, semantic, normalized_only=True)
 
 
 if __name__ == "__main__":

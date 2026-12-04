@@ -46,7 +46,15 @@ if(BUILD_TESTING)
 endif()
 
 option(CHINESE_CLIP_IMAGE_VALIDATION "Build the independent image preprocessing validation" OFF)
+option(CHINESE_CLIP_ONNX_VALIDATION "Build the independent ONNX Runtime CPU validation" OFF)
+option(CHINESE_CLIP_SEMANTIC "Build the PicMind semantic encoder" OFF)
+if(CHINESE_CLIP_SEMANTIC AND (NOT CHINESE_CLIP_IMAGE_VALIDATION OR NOT CHINESE_CLIP_ONNX_VALIDATION))
+    message(FATAL_ERROR "CHINESE_CLIP_SEMANTIC requires CHINESE_CLIP_IMAGE_VALIDATION=ON and CHINESE_CLIP_ONNX_VALIDATION=ON.")
+endif()
 if(CHINESE_CLIP_IMAGE_VALIDATION)
+    if(BUILD_TESTING OR CHINESE_CLIP_SEMANTIC)
+        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui)
+    endif()
     add_library(chinese_clip_image_preprocess STATIC cpp/image_preprocess.cpp)
     target_compile_features(chinese_clip_image_preprocess PUBLIC cxx_std_17)
     target_include_directories(chinese_clip_image_preprocess PUBLIC cpp)
@@ -57,7 +65,6 @@ if(CHINESE_CLIP_IMAGE_VALIDATION)
     endif()
 
     if(BUILD_TESTING)
-        find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Core Gui)
         add_executable(chinese_clip_image_probe tests/image_probe.cpp cpp/image_decode_qt.cpp)
         target_link_libraries(chinese_clip_image_probe PRIVATE chinese_clip_image_preprocess Qt6::Gui)
         if(MSVC)
@@ -75,7 +82,6 @@ if(CHINESE_CLIP_IMAGE_VALIDATION)
     endif()
 endif()
 
-option(CHINESE_CLIP_ONNX_VALIDATION "Build the independent ONNX Runtime CPU validation" OFF)
 if(CHINESE_CLIP_ONNX_VALIDATION)
     if(NOT CHINESE_CLIP_IMAGE_VALIDATION)
         message(FATAL_ERROR "CHINESE_CLIP_ONNX_VALIDATION requires CHINESE_CLIP_IMAGE_VALIDATION=ON.")
@@ -111,6 +117,18 @@ if(CHINESE_CLIP_ONNX_VALIDATION)
         target_compile_options(chinese_clip_onnx PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
 
+    if(CHINESE_CLIP_SEMANTIC)
+        add_library(picmind_semantic STATIC ../../src/semantic/semantic_encoder.cpp cpp/image_decode_qt.cpp)
+        set_target_properties(picmind_semantic PROPERTIES CXX_EXTENSIONS OFF)
+        target_compile_features(picmind_semantic PUBLIC cxx_std_17)
+        target_include_directories(picmind_semantic PUBLIC ../../src)
+        target_link_libraries(picmind_semantic PRIVATE
+            chinese_clip_onnx chinese_clip_tokenizer chinese_clip_image_preprocess Qt6::Gui)
+        if(MSVC)
+            target_compile_options(picmind_semantic PRIVATE /utf-8 /W4)
+        endif()
+    endif()
+
     if(BUILD_TESTING)
         if(NOT CHINESE_CLIP_MODEL_DIR)
             message(FATAL_ERROR "Set CHINESE_CLIP_MODEL_DIR to the directory used for the exported ONNX models.")
@@ -124,19 +142,37 @@ if(CHINESE_CLIP_ONNX_VALIDATION)
         elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(chinese_clip_onnx_probe PRIVATE -fno-fast-math -ffp-contract=off)
         endif()
+        set(semantic_probe)
+        if(CHINESE_CLIP_SEMANTIC)
+            target_compile_definitions(chinese_clip_onnx PUBLIC CHINESE_CLIP_TEST_SESSION_COUNT)
+            add_executable(chinese_clip_semantic_test tests/semantic_encoder_test.cpp)
+            set_target_properties(chinese_clip_semantic_test PROPERTIES
+                CXX_EXTENSIONS OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/semantic-test")
+            target_link_libraries(chinese_clip_semantic_test PRIVATE picmind_semantic chinese_clip_onnx Qt6::Core)
+            if(MSVC)
+                target_compile_options(chinese_clip_semantic_test PRIVATE /utf-8 /W4)
+            endif()
+            set(semantic_probe "$<TARGET_FILE:chinese_clip_semantic_test>")
+        endif()
         add_test(NAME chinese_clip_onnx_parity
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/python/onnx_parity.py"
                 "${CHINESE_CLIP_SOURCE}" "${GIT_EXECUTABLE}" "${CHINESE_CLIP_COMMIT}" "${CHINESE_CLIP_VOCAB_SHA256}"
                 "${CHINESE_CLIP_MODEL_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/data/astronaut.png"
-                "$<TARGET_FILE:chinese_clip_onnx_probe>")
+                "$<TARGET_FILE:chinese_clip_onnx_probe>" ${semantic_probe})
         set_tests_properties(chinese_clip_onnx_parity PROPERTIES
             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" TIMEOUT 900)
         if(WIN32)
             # Windows searches System32 before PATH; use the pinned DLL beside the probe.
-            add_custom_command(TARGET chinese_clip_onnx_probe POST_BUILD
-                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "$<TARGET_FILE:chinese_clip_ort>" "$<TARGET_FILE_DIR:chinese_clip_onnx_probe>"
-                VERBATIM)
+            set(probes chinese_clip_onnx_probe)
+            if(CHINESE_CLIP_SEMANTIC)
+                list(APPEND probes chinese_clip_semantic_test)
+            endif()
+            foreach(probe IN LISTS probes)
+                add_custom_command(TARGET ${probe} POST_BUILD
+                    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                        "$<TARGET_FILE:chinese_clip_ort>" "$<TARGET_FILE_DIR:${probe}>"
+                    VERBATIM)
+            endforeach()
             set_tests_properties(chinese_clip_onnx_parity PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         endif()

@@ -10,6 +10,8 @@
 
 namespace picmind::chinese_clip {
 
+inline constexpr char onnxTextFilename[] = "text.fp32.onnx";
+inline constexpr char onnxImageFilename[] = "image.fp32.onnx";
 inline constexpr std::size_t onnxTextSize = 52;
 inline constexpr std::size_t onnxImageSize = 3 * 224 * 224;
 inline constexpr std::size_t onnxFeatureSize = 512;
@@ -19,6 +21,10 @@ struct OnnxFeatures {
     std::array<float, onnxFeatureSize> raw;
     std::array<float, onnxFeatureSize> normalized;
 };
+
+#ifdef CHINESE_CLIP_TEST_SESSION_COUNT
+std::size_t sessionCreationCountForTesting() noexcept;
+#endif
 
 class ChineseClipOnnx {
 public:
