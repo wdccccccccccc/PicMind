@@ -23,7 +23,8 @@ target_link_libraries(picmind_semantic_search_core PUBLIC picmind_semantic_store
 
 option(PICMIND_SEMANTIC_BACKFILL "Build the optional ONNX Runtime semantic backfill command" OFF)
 option(PICMIND_SEMANTIC_SEARCH "Build the optional ONNX Runtime semantic search command" OFF)
-if(PICMIND_SEMANTIC_BACKFILL OR PICMIND_SEMANTIC_SEARCH)
+option(PICMIND_SEMANTIC_BENCHMARK "Build the optional Exact/HNSW semantic benchmark" OFF)
+if(PICMIND_SEMANTIC_BACKFILL OR PICMIND_SEMANTIC_SEARCH OR PICMIND_SEMANTIC_BENCHMARK)
     set(chinese_clip_binary_dir "${CMAKE_CURRENT_BINARY_DIR}/chinese_clip")
     function(picmind_add_chinese_clip)
         set(BUILD_TESTING OFF)
@@ -57,6 +58,18 @@ if(PICMIND_SEMANTIC_SEARCH)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/semantic-search")
     target_link_libraries(picmind_semantic_search PRIVATE picmind_semantic_search_core picmind_semantic)
     picmind_copy_ort_runtime(picmind_semantic_search)
+endif()
+
+if(PICMIND_SEMANTIC_BENCHMARK)
+    set(PICMIND_HNSWLIB_INCLUDE_DIR "" CACHE PATH "Path containing hnswlib 0.8.0 headers")
+    if(NOT EXISTS "${PICMIND_HNSWLIB_INCLUDE_DIR}/hnswlib/hnswlib.h")
+        message(FATAL_ERROR "Set PICMIND_HNSWLIB_INCLUDE_DIR to the extracted hnswlib 0.8.0 directory.")
+    endif()
+    add_executable(picmind_semantic_benchmark benchmarks/semantic_benchmark.cpp)
+    target_include_directories(picmind_semantic_benchmark SYSTEM PRIVATE "${PICMIND_HNSWLIB_INCLUDE_DIR}")
+    target_compile_definitions(picmind_semantic_benchmark PRIVATE PSAPI_VERSION=1)
+    target_link_libraries(picmind_semantic_benchmark PRIVATE picmind_semantic_search_core picmind_semantic Psapi)
+    picmind_copy_ort_runtime(picmind_semantic_benchmark)
 endif()
 
 find_package(OpenCV 4.11.0 EXACT REQUIRED COMPONENTS core imgproc)
@@ -167,9 +180,13 @@ if(BUILD_TESTING)
         target_link_libraries(picmind_semantic_search_real_test PRIVATE picmind_semantic_search_core picmind_semantic)
         add_dependencies(picmind_semantic_search_real_test picmind_semantic_search)
         picmind_copy_ort_runtime(picmind_semantic_search_real_test)
+        if(PICMIND_SEMANTIC_BENCHMARK)
+            add_dependencies(picmind_semantic_search_real_test picmind_semantic_benchmark)
+            set(semantic_benchmark_test_arg "$<TARGET_FILE:picmind_semantic_benchmark>")
+        endif()
         add_test(NAME semantic_search_real COMMAND picmind_semantic_search_real_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/astronaut.png" "${CHINESE_CLIP_MODEL_DIR}"
-            "${chinese_clip_binary_dir}/vocab.txt" "$<TARGET_FILE:picmind_semantic_search>")
+            "${chinese_clip_binary_dir}/vocab.txt" "$<TARGET_FILE:picmind_semantic_search>" ${semantic_benchmark_test_arg})
         set_tests_properties(semantic_search_real PROPERTIES
             ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace picmind {
 namespace {
@@ -18,10 +19,10 @@ bool ranksBefore(const SemanticSearchHit &left, const SemanticSearchHit &right)
 
 } // namespace
 
-std::vector<SemanticSearchHit> searchSemantic(const SemanticVectorStore &store, const QString &modelKey,
-                                               const semantic::SemanticVector &query, std::size_t topK)
+SemanticTopK::SemanticTopK(const semantic::SemanticVector &query, std::size_t topK)
+    : query_(query), topK_(topK), queryNorm_(0.0)
 {
-    if (topK == 0)
+    if (topK_ == 0)
         throw std::invalid_argument("Semantic search requires a positive top K");
 
     double querySquaredNorm = 0.0;
@@ -32,33 +33,47 @@ std::vector<SemanticSearchHit> searchSemantic(const SemanticVectorStore &store, 
     }
     if (querySquaredNorm == 0.0)
         throw std::invalid_argument("Semantic query vector must have a nonzero norm");
-    const double queryNorm = std::sqrt(querySquaredNorm);
+    queryNorm_ = std::sqrt(querySquaredNorm);
+}
 
+void SemanticTopK::add(qint64 imageId, const QString &path, const QString &name,
+                       const semantic::SemanticVector &vector)
+{
+    double dot = 0.0;
+    double squaredNorm = 0.0;
+    for (std::size_t i = 0; i < vector.size(); ++i) {
+        const double component = vector[i];
+        dot += query_[i] * component;
+        squaredNorm += component * component;
+    }
+    const SemanticSearchHit hit{imageId, path, name, dot / (queryNorm_ * std::sqrt(squaredNorm))};
     // Keep the worst retained hit at the front for constant-time rejection.
-    std::vector<SemanticSearchHit> hits;
+    if (hits_.size() < topK_) {
+        hits_.push_back(hit);
+    } else {
+        if (!ranksBefore(hit, hits_.front()))
+            return;
+        std::pop_heap(hits_.begin(), hits_.end(), ranksBefore);
+        hits_.back() = hit;
+    }
+    std::push_heap(hits_.begin(), hits_.end(), ranksBefore);
+}
+
+std::vector<SemanticSearchHit> SemanticTopK::finish() &&
+{
+    std::sort_heap(hits_.begin(), hits_.end(), ranksBefore);
+    return std::move(hits_);
+}
+
+std::vector<SemanticSearchHit> searchSemantic(const SemanticVectorStore &store, const QString &modelKey,
+                                               const semantic::SemanticVector &query, std::size_t topK)
+{
+    SemanticTopK hits(query, topK);
     store.forEachCurrent(modelKey, [&](qint64 imageId, const QString &path, const QString &name,
                                        const semantic::SemanticVector &vector) {
-        double dot = 0.0;
-        double squaredNorm = 0.0;
-        for (std::size_t i = 0; i < vector.size(); ++i) {
-            const double component = vector[i];
-            dot += query[i] * component;
-            squaredNorm += component * component;
-        }
-        const SemanticSearchHit hit{imageId, path, name, dot / (queryNorm * std::sqrt(squaredNorm))};
-        if (hits.size() < topK) {
-            hits.push_back(hit);
-        } else {
-            if (!ranksBefore(hit, hits.front()))
-                return;
-            std::pop_heap(hits.begin(), hits.end(), ranksBefore);
-            hits.back() = hit;
-        }
-        std::push_heap(hits.begin(), hits.end(), ranksBefore);
+        hits.add(imageId, path, name, vector);
     });
-
-    std::sort_heap(hits.begin(), hits.end(), ranksBefore);
-    return hits;
+    return std::move(hits).finish();
 }
 
 } // namespace picmind

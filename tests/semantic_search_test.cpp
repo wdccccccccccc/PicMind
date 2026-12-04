@@ -18,6 +18,9 @@
 
 #ifdef PICMIND_TEST_REAL_SEMANTIC
 #include <QProcess>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QStringDecoder>
 #endif
 
@@ -380,7 +383,7 @@ QByteArray runCli(const QString &executable, const QStringList &args, bool expec
 }
 
 void testRealEncoderAndCli(const QString &astronaut, const QString &modelDir, const QString &vocab,
-                           const QString &cli)
+                           const QString &cli, const QString &benchmark)
 {
     require(QFileInfo(cli).isAbsolute(), QStringLiteral("Search CLI path must be absolute"));
     Fixture fixture;
@@ -459,6 +462,34 @@ void testRealEncoderAndCli(const QString &astronaut, const QString &modelDir, co
     invalid = args;
     invalid[4] = QStringLiteral("0");
     runCli(cli, invalid, false);
+
+    if (!benchmark.isEmpty()) {
+        const auto queryPath = fixture.path(QStringLiteral("queries.json"));
+        const auto resultPath = fixture.path(QStringLiteral("benchmark.json"));
+        QFile queryFile(queryPath);
+        const auto bytes = QJsonDocument(QJsonArray{QJsonObject{{"query_id", "astronaut"}, {"text", text}}}).toJson();
+        require(queryFile.open(QIODevice::WriteOnly) && queryFile.write(bytes) == bytes.size(),
+                QStringLiteral("Could not write benchmark query fixture"));
+        queryFile.close();
+        QStringList benchmarkArgs{QStringLiteral("run"), fixture.directory, modelDir, vocab, queryPath,
+                                  resultPath, QStringLiteral("3"), QStringLiteral("3"), QStringLiteral("3"),
+                                  QStringLiteral("2")};
+        runCli(benchmark, benchmarkArgs);
+        QFile results(resultPath);
+        require(results.open(QIODevice::ReadOnly), QStringLiteral("Benchmark did not write results"));
+        const auto report = QJsonDocument::fromJson(results.readAll()).object();
+        const auto ranked = report.value("queries").toArray().at(0).toObject();
+        QJsonArray expected;
+        for (const auto &hit : reference)
+            expected.append(QString::number(hit.imageId));
+        for (const auto *method : {"exact", "hnsw", "sqlite_exact"})
+            require(ranked.value(QString::fromLatin1(method)).toObject().value("image_ids").toArray() == expected,
+                    QStringLiteral("Benchmark ranking disagrees with the independent reference"));
+        benchmarkArgs[7] = QStringLiteral("2");
+        runCli(benchmark, benchmarkArgs, false);
+        benchmarkArgs[6] = benchmarkArgs[7] = benchmarkArgs[8] = QStringLiteral("4");
+        runCli(benchmark, benchmarkArgs, false);
+    }
 }
 #endif
 
@@ -470,15 +501,15 @@ int main(int argc, char *argv[])
     try {
         const auto args = QCoreApplication::arguments();
 #ifdef PICMIND_TEST_REAL_SEMANTIC
-        require(args.size() == 5,
-                QStringLiteral("Usage: %1 astronaut-path model-dir vocab-path search-cli").arg(args.value(0)));
+        require(args.size() == 5 || args.size() == 6,
+                QStringLiteral("Usage: %1 astronaut-path model-dir vocab-path search-cli [benchmark-cli]").arg(args.value(0)));
 #else
         require(args.size() == 1, QStringLiteral("Usage: %1").arg(args.value(0)));
 #endif
         testRankingAndFiltering();
         testReadOnlyOpeningAndSqlFailure();
 #ifdef PICMIND_TEST_REAL_SEMANTIC
-        testRealEncoderAndCli(args[1], args[2], args[3], args[4]);
+        testRealEncoderAndCli(args[1], args[2], args[3], args[4], args.value(5));
 #endif
         return 0;
     } catch (const std::exception &error) {
