@@ -206,19 +206,27 @@ struct PendingImage {
 
 } // namespace
 
-Library::Library(const QString &dataDirectory) : directory_(QDir(dataDirectory).absolutePath())
+Library::Library(const QString &dataDirectory, OpenMode mode) : directory_(QDir(dataDirectory).absolutePath())
 {
-    if (!QDir().mkpath(thumbnailPath(directory_, QString())))
+    const bool readOnly = mode == OpenMode::ExistingReadOnly;
+    if (!readOnly && !QDir().mkpath(thumbnailPath(directory_, QString())))
         fail(QStringLiteral("无法创建图库目录：%1").arg(directory_));
 
     const QString connection = QUuid::createUuid().toString(QUuid::WithoutBraces);
     try {
         db_ = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connection);
-        db_.setConnectOptions(QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
+        db_.setConnectOptions(readOnly ? QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000;QSQLITE_OPEN_READONLY")
+                                       : QStringLiteral("QSQLITE_BUSY_TIMEOUT=5000"));
         db_.setDatabaseName(QDir(directory_).filePath(QStringLiteral("library.sqlite3")));
         if (!db_.open())
             fail(db_.lastError().text());
-        initialize(db_);
+        if (readOnly) {
+            const int version = databaseVersion(db_);
+            if (version != schemaVersion)
+                fail(QStringLiteral("只读模式要求图库数据库版本为 %1（当前为 %2）").arg(schemaVersion).arg(version));
+        } else {
+            initialize(db_);
+        }
     } catch (...) {
         db_.close();
         db_ = QSqlDatabase();

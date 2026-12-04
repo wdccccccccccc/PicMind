@@ -228,6 +228,26 @@ std::optional<semantic::SemanticVector> SemanticVectorStore::loadCurrent(qint64 
     return next(query) ? decodePayload(query.value(0), query.value(1)) : std::nullopt;
 }
 
+void SemanticVectorStore::forEachCurrent(
+    const QString &modelKey,
+    const std::function<void(qint64, const QString &, const QString &,
+                             const semantic::SemanticVector &)> &visit) const
+{
+    QSqlQuery query(library_.db_);
+    query.setForwardOnly(true);
+    prepare(query, QStringLiteral(R"sql(
+        SELECT i.id,i.original_path,i.name,v.dimension,v.payload
+        FROM image_semantic_vectors v JOIN images i ON i.id=v.image_id
+        WHERE i.status='active' AND v.model_key=? AND v.content_revision=i.content_revision
+    )sql"));
+    query.addBindValue(modelKey);
+    execute(query);
+    while (next(query)) {
+        if (const auto vector = decodePayload(query.value(3), query.value(4)))
+            visit(query.value(0).toLongLong(), query.value(1).toString(), query.value(2).toString(), *vector);
+    }
+}
+
 SemanticBackfillResult SemanticVectorStore::backfill(
     const QString &modelKey, const std::function<semantic::SemanticVector(const QString &)> &encodeImage) const
 {

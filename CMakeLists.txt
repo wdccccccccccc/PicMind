@@ -18,8 +18,12 @@ target_include_directories(picmind_library PUBLIC src)
 add_library(picmind_semantic_store STATIC src/db/semantic_vector_store.cpp)
 target_link_libraries(picmind_semantic_store PUBLIC picmind_library)
 
+add_library(picmind_semantic_search_core STATIC src/search/semantic_search.cpp)
+target_link_libraries(picmind_semantic_search_core PUBLIC picmind_semantic_store)
+
 option(PICMIND_SEMANTIC_BACKFILL "Build the optional ONNX Runtime semantic backfill command" OFF)
-if(PICMIND_SEMANTIC_BACKFILL)
+option(PICMIND_SEMANTIC_SEARCH "Build the optional ONNX Runtime semantic search command" OFF)
+if(PICMIND_SEMANTIC_BACKFILL OR PICMIND_SEMANTIC_SEARCH)
     set(chinese_clip_binary_dir "${CMAKE_CURRENT_BINARY_DIR}/chinese_clip")
     function(picmind_add_chinese_clip)
         set(BUILD_TESTING OFF)
@@ -39,10 +43,20 @@ if(PICMIND_SEMANTIC_BACKFILL)
                 VERBATIM)
         endif()
     endfunction()
+endif()
 
+if(PICMIND_SEMANTIC_BACKFILL)
     add_executable(picmind_semantic_backfill src/semantic/semantic_backfill_main.cpp)
     target_link_libraries(picmind_semantic_backfill PRIVATE picmind_semantic_store picmind_semantic)
     picmind_copy_ort_runtime(picmind_semantic_backfill)
+endif()
+
+if(PICMIND_SEMANTIC_SEARCH)
+    add_executable(picmind_semantic_search src/semantic/semantic_search_main.cpp)
+    set_target_properties(picmind_semantic_search PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/semantic-search")
+    target_link_libraries(picmind_semantic_search PRIVATE picmind_semantic_search_core picmind_semantic)
+    picmind_copy_ort_runtime(picmind_semantic_search)
 endif()
 
 find_package(OpenCV 4.11.0 EXACT REQUIRED COMPONENTS core imgproc)
@@ -133,6 +147,31 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/astronaut.png" "${CHINESE_CLIP_MODEL_DIR}"
             "${chinese_clip_binary_dir}/vocab.txt")
         set_tests_properties(semantic_vector_store_real PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+            TIMEOUT 900)
+    endif()
+
+    add_executable(picmind_semantic_search_test tests/semantic_search_test.cpp)
+    target_link_libraries(picmind_semantic_search_test PRIVATE picmind_semantic_search_core)
+    add_test(NAME semantic_search COMMAND picmind_semantic_search_test)
+    set_tests_properties(semantic_search PROPERTIES
+        ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+        TIMEOUT 30)
+
+    if(PICMIND_SEMANTIC_SEARCH AND CHINESE_CLIP_MODEL_DIR AND IS_DIRECTORY "${CHINESE_CLIP_MODEL_DIR}")
+        add_executable(picmind_semantic_search_real_test tests/semantic_search_test.cpp)
+        set_target_properties(picmind_semantic_search_real_test PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/semantic-search-real-test")
+        target_compile_definitions(picmind_semantic_search_real_test PRIVATE PICMIND_TEST_REAL_SEMANTIC=1)
+        target_link_libraries(picmind_semantic_search_real_test PRIVATE picmind_semantic_search_core picmind_semantic)
+        add_dependencies(picmind_semantic_search_real_test picmind_semantic_search)
+        picmind_copy_ort_runtime(picmind_semantic_search_real_test)
+        add_test(NAME semantic_search_real COMMAND picmind_semantic_search_real_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/astronaut.png" "${CHINESE_CLIP_MODEL_DIR}"
+            "${chinese_clip_binary_dir}/vocab.txt" "$<TARGET_FILE:picmind_semantic_search>")
+        set_tests_properties(semantic_search_real PROPERTIES
+            ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1"
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
             TIMEOUT 900)
     endif()

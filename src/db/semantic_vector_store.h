@@ -25,6 +25,11 @@ public:
     explicit SemanticVectorStore(Library &library) : library_(library) {}
 
     std::optional<semantic::SemanticVector> loadCurrent(qint64 imageId, const QString &modelKey) const;
+    // The callback runs while the query is active and must not modify the library.
+    void forEachCurrent(
+        const QString &modelKey,
+        const std::function<void(qint64, const QString &, const QString &,
+                                 const semantic::SemanticVector &)> &visit) const;
     SemanticBackfillResult backfill(
         const QString &modelKey,
         const std::function<semantic::SemanticVector(const QString &)> &encodeImage) const;

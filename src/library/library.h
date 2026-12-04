@@ -17,7 +17,9 @@ struct ImageRecord {
 
 class Library {
 public:
-    explicit Library(const QString &dataDirectory);
+    enum class OpenMode { ReadWrite, ExistingReadOnly };
+
+    explicit Library(const QString &dataDirectory, OpenMode mode = OpenMode::ReadWrite);
     ~Library();
     Library(const Library &) = delete;
     Library &operator=(const Library &) = delete;
